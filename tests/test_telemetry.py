@@ -320,6 +320,28 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(data['runs'][0]['status'], 'error')
         self.assertNotIn('PRIVATE_HTTP_ERROR', json.dumps(data))
 
+    def test_injected_failure_without_isolated_telemetry_never_records_a_real_agent_error(self):
+        class FakeHttp:
+            def json(self, *args, **kwargs):
+                raise RuntimeError('Expected test failure')
+        with patch.dict(os.environ, {'MARKETING_TELEMETRY_ROOT': ''}), patch('marketing.agents.activity') as instrument:
+            with self.assertRaises(RuntimeError):
+                Agents(self.config(), FakeHttp()).run('00-orquestador', {}, BRIEF)
+            instrument.assert_not_called()
+        self.assertFalse((self.root / 'runtime' / DATABASE_NAME).exists())
+
+    def test_production_view_excludes_historical_test_events_without_deleting_them(self):
+        with activity(self.root, '02-guionista', 'Guion real', source='cli'):
+            pass
+        with self.assertRaises(RuntimeError):
+            with activity(self.root, '02-guionista', 'Prueba negativa', source='injected_client'):
+                raise RuntimeError('Expected test failure')
+        production = read_activity(self.root, include_injected=False)
+        self.assertEqual(len(production['runs']), 1)
+        self.assertEqual(production['runs'][0]['status'], 'completed')
+        self.assertTrue(all(e['source'] == 'cli' for e in production['events']))
+        self.assertEqual(len(read_activity(self.root)['runs']), 2)
+
     def test_workflow_adds_job_identity_to_telemetry_only(self):
         class FakeHttp:
             def json(self, method, url, **kwargs):

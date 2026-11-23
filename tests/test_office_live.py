@@ -59,6 +59,18 @@ class LiveOfficeTests(unittest.TestCase):
         self.assertEqual(snapshot['source']['mode'],'snapshot')
         self.assertNotIn('live_status',snapshot['agents'][0])
 
+    def test_test_failures_never_replace_the_last_real_agent_status(self):
+        snapshot=build_snapshot(self.root, mode='snapshot', skill_paths={})
+        real={'run_id':'real','agent_id':'13-motion','source':'cli','status':'completed','task':'Trabajo real','started_at':'2026-11-21T20:00:00Z'}
+        fake={'run_id':'fake','agent_id':'13-motion','source':'injected_client','status':'error','task':'Prueba negativa','started_at':'2026-11-22T20:00:00Z'}
+        with patch('marketing.telemetry.read_activity',return_value={'runs':[fake,real],'events':[dict(fake,at=fake['started_at'])]}) as read, patch('marketing.codex_activity.read_codex_activity',return_value={}):
+            attach_live_activity(snapshot,self.root)
+        read.assert_called_once_with(self.root, include_injected=False)
+        self.assertEqual(snapshot['agents'][0]['live_status'],'completed')
+        self.assertEqual(snapshot['agents'][0]['current_task'],'Trabajo real')
+        self.assertEqual(len(snapshot['runs']),1)
+        self.assertEqual(snapshot['events'],[])
+
 
 if __name__=='__main__':
     unittest.main()

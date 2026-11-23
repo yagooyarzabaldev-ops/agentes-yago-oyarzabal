@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 
 from .config import AppError
@@ -149,6 +150,10 @@ class Agents:
     def run(self, role, context, schema):
         context = dict(context)
         job_id = context.pop('_office_job_id', None)
+        # Test doubles must not write negative test results to the real office.
+        # Instrumentation tests explicitly provide an isolated telemetry root.
+        if self.telemetry_source == 'injected_client' and not os.environ.get('MARKETING_TELEMETRY_ROOT'):
+            return self._run(role, context, schema)
         with activity(self.config.root, role, 'Ejecutar contrato de ' + role.split('-', 1)[-1].replace('-', ' '),
                       job_id=job_id, source=self.telemetry_source):
             return self._run(role, context, schema)

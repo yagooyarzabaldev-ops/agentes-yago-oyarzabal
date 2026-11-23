@@ -225,9 +225,10 @@ def attach_live_activity(snapshot, root):
     """Combine independently observed runs; history never becomes a live execution."""
     from .telemetry import read_activity
     from .codex_activity import read_codex_activity
-    telemetry = read_activity(root)
+    telemetry = read_activity(root, include_injected=False)
     codex = read_codex_activity(root)
-    runs = telemetry.get('runs', []) + codex.get('runs', [])
+    runs = [run for run in telemetry.get('runs', []) + codex.get('runs', [])
+            if run.get('source') != 'injected_client']
     runs.sort(key=lambda r: r.get('heartbeat_at') or r.get('started_at') or '', reverse=True)
     skills = {s['id']: s['name'] for s in snapshot['skills']}
     skills.update({'sites': 'Sites', 'openai-docs': 'OpenAI Docs', 'built-in-browser': 'Navegador integrado'})
@@ -246,7 +247,8 @@ def attach_live_activity(snapshot, root):
                      current_skill=skills.get(current.get('skill_id'), current.get('skill_id')) if current else None,
                      skill_evidence=current.get('skill_evidence') if current else None)
     snapshot['runs'] = runs[:100]
-    snapshot['events'] = sorted(telemetry.get('events', []) + codex.get('events', []),
+    snapshot['events'] = sorted([event for event in telemetry.get('events', []) + codex.get('events', [])
+                                if event.get('source') != 'injected_client'],
                                 key=lambda e: e.get('at') or '', reverse=True)[:100]
     snapshot['summary']['active_verified'] = sum(a['live_status'] == 'active' for a in snapshot['agents'])
     snapshot['summary']['active_runs'] = sum(bool(r.get('verified_active')) for r in runs)

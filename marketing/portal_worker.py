@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -22,6 +23,116 @@ from .telemetry import activity, process_probe
 
 INTERVAL = 30
 TIMEOUT = 5400
+SAFE_EXECUTION_BLOCKED = ('El entorno de producción quedó en modo de solo lectura y rechazó la ejecución de comandos. '
+                          'No se pudo iniciar el montaje. El ejecutor necesita una corrección técnica antes de continuar.')
+SAFE_CLAIM_UNKNOWN = ('El reclamo de un pedido quedó incierto. No se inició su producción. '
+                      'El ejecutor está detenido para reconciliar el estado sin duplicar pedidos.')
+PHASE_MESSAGES = {
+    'preparing': 'Preparando los archivos y las referencias del pedido.',
+    'generating': 'Produciendo el reel con las herramientas locales.',
+    'checking': 'Comprobando el archivo exportado antes de entregarlo.',
+    'uploading': 'Cargando el resultado y verificando su transferencia.',
+}
+
+
+class ProductionIssue(AppError):
+    """A safe diagnostic code/message, never a raw private execution log."""
+    def __init__(self, code, message, *, environment_blocked=False, evidence=()):
+        super().__init__(message)
+        self.code = code
+        self.environment_blocked = environment_blocked
+        self.evidence = tuple(evidence)
+
+
+def execution_blocker(log_path):
+    """Classify real CLI diagnostics; emit only fixed descriptions and evidence labels."""
+    try:
+        path = Path(log_path)
+        with path.open('rb') as stream:
+            header = stream.read(8192).decode('utf-8', errors='replace')
+            if path.stat().st_size > 2_000_000:
+                stream.seek(-2_000_000, os.SEEK_END)
+                tail = stream.read(2_000_000).decode('utf-8', errors='replace')
+            else:
+                tail = header + stream.read(2_000_000).decode('utf-8', errors='replace')
+    except (OSError, ValueError, TypeError):
+        return None
+    # A model's summary or a user phrase alone cannot trip the global breaker.
+    readonly = bool(re.search(r'(?im)^sandbox:\s*read-only\s*$', header))
+    denied_exec = bool(re.search(r'(?is)\bexec_command\b.{0,1200}\bRejected\b.{0,1200}\bblocked by policy\b', tail))
+    if readonly and denied_exec:
+        return ProductionIssue('execution_blocked', SAFE_EXECUTION_BLOCKED, environment_blocked=True,
+                               evidence=('sandbox_read_only', 'exec_rejected_by_policy'))
+    return None
+
+
+def needs_material_issue(summary, log_path=None):
+    blocked = execution_blocker(log_path) if log_path else None
+    if blocked:
+        return blocked
+    # Do not relay arbitrary model text (paths, credentials, or client content) to a public status.
+    text = str(summary or '').lower()
+    if re.search(r'\b(?:voz|voice|narraci[oó]n|audio)\b', text) and re.search(r'falt|necesit|missing|sin |no (?:hay|voice|audio)', text):
+        return ProductionIssue('needs_material', 'La producción necesita material: informó que falta una grabación de voz utilizable para este pedido.')
+    if re.search(r'im[aá]gen|images?|originales', text) and re.search(r'falt|necesit|missing|insuficien|no (?:hay|tengo)', text):
+        return ProductionIssue('needs_material', 'La producción necesita material: informó que faltan imágenes originales suficientes para completar el reel.')
+    if re.search(r'pinterest|tablero|referenc', text) and re.search(r'privad|acceso|inacces|no pued|unavailable', text):
+        return ProductionIssue('needs_material', 'La producción necesita material: no pudo acceder a las referencias visuales del pedido.')
+    if re.search(r'herramient|tools?|ffmpeg|ffprobe', text):
+        return ProductionIssue('production_incomplete', 'La producción informó una limitación de herramientas. El equipo debe revisar el resultado técnico antes de continuar.')
+    return ProductionIssue('needs_material', 'La producción necesita material o recursos adicionales. El resultado informa una dependencia pendiente; todavía no hay un reel entregable.')
+
+
+def read_blocker(runtime):
+    path = Path(runtime) / 'worker-blocker.json'
+    if not path.exists():
+        for marker in (Path(runtime) / 'resumptions').glob('*.json'):
+            try:
+                recovery = load_json(marker)
+            except AppError:
+                recovery = {}
+            if recovery.get('state') != 'complete':
+                return {'code': 'resumption_unresolved', 'message': 'Hay una reanudación sin reconciliar. El ejecutor no tomará pedidos hasta revisar su estado.',
+                        'job_id': recovery.get('job_id'), 'run_id': recovery.get('run_id'), 'evidence': ['resumption_incomplete']}
+        return None
+    try:
+        value = load_json(path)
+    except AppError:
+        return {'code': 'blocker_record_invalid', 'message': 'Hay un bloqueo local pendiente de revisión. El ejecutor no tomará nuevos pedidos.',
+                'job_id': None, 'run_id': None, 'evidence': ['blocker_record_invalid']}
+    # Only fields generated by the worker are displayed; no arbitrary saved strings enter heartbeat.
+    code = value.get('code')
+    if code == 'execution_blocked':
+        message = SAFE_EXECUTION_BLOCKED
+    elif code == 'codex_unavailable':
+        message = 'No está disponible la herramienta local de producción. El ejecutor necesita una corrección técnica antes de continuar.'
+    elif code == 'claim_unknown':
+        message = SAFE_CLAIM_UNKNOWN
+    else:
+        message = 'Hay un bloqueo local pendiente de revisión. El ejecutor no tomará nuevos pedidos.'
+    return dict(value, message=message)
+
+
+def record_environment_blocker(root, job_id):
+    """Restore a durable blocker from an existing receipt/log, without executing or contacting anything."""
+    runtime = Path(root) / 'runtime/portal'
+    existing = read_blocker(runtime)
+    if existing:
+        return existing
+    job_id = validate_id(job_id)
+    receipt = load_json(safe_target(runtime, f'receipts/{job_id}.json'))
+    if receipt.get('job_id') != job_id or receipt.get('state') == 'delivered':
+        raise AppError('El recibo no corresponde a un pedido fallido recuperable.')
+    run_id = validate_id(str(receipt.get('run_id') or ''))
+    issue = execution_blocker(safe_target(runtime, f'receipts/{job_id}.codex.log'))
+    if not issue:
+        raise AppError('El registro no acredita un bloqueo del entorno; no se creó ningún bloqueo.')
+    blocker = {'code': issue.code, 'message': str(issue), 'evidence': list(issue.evidence),
+               'job_id': job_id, 'run_id': run_id, 'created_at': now(), 'requires_intervention': True}
+    write_json(runtime / 'worker-blocker.json', blocker)
+    return blocker
+
+
 SOURCE_FILES = (
     'config/video-style.json', 'config/brand-guidelines.json',
     'production/COORDINACION-EDITORIAL.md', 'production/ESTILO-Y-FLUJO.md',
@@ -60,6 +171,10 @@ informá la dependencia exacta como needs_material. No inventes transcripciones 
 Armá un reel real, no un plan: conservación de voz/acento/sentido, mínimo 10 originales
 distintos, imágenes vinculadas a la frase y movimiento visible. La duración base es 60–75 s;
 si el contenido requiere otro tiempo dentro de 20–180 s, justificá duration_reason.
+Si brief.json tiene requested_duration_seconds, respetá esa duración explícita del pedido:
+para ese pedido se admite 5–180 s, con tolerancia de un segundo o 5% y duration_reason.
+Esta excepción por pedido no cambia el perfil global. requestedScript contiene el guion
+manual vigente, si existe: conservá su intención, hechos y vocabulario al adaptar el montaje.
 El layout y cámara se adaptan al material de la persona; no suplantes su voz por la de Yago.
 No acelerar narración ni clonar voces. Si no existe voz y el pedido la necesita, explicalo.
 Cerrar cortes, voz limpia, subtítulos y duración antes de incorporar la música original
@@ -129,13 +244,34 @@ def clean_environment(source=None):
 
 
 def codex_command(executable, workspace, report):
-    return [str(executable), 'exec', '--ignore-user-config', '--ephemeral',
+    command = [str(executable), 'exec', '--ignore-user-config', '--ephemeral',
             '--sandbox', 'workspace-write', '--skip-git-repo-check', '--cd', str(workspace),
             '-c', 'approval_policy="never"', '-c', 'features.multi_agent=false',
             '-c', 'features.plugins=false', '-c', 'features.apps=false',
-            '-c', 'sandbox_workspace_write.network_access=false',
+            '-c', 'sandbox_workspace_write.network_access=false']
+    if os.name == 'nt':
+        # Select the Windows sandbox backend explicitly: user config is intentionally ignored.
+        command.extend(['-c', 'windows.sandbox="elevated"'])
+    return command + [
             '--output-schema', str(workspace / 'result-schema.json'),
             '--output-last-message', str(report), '--color', 'never', '-']
+
+
+def requested_duration(job):
+    explicit = job.get('requested_duration_seconds')
+    if explicit is None:
+        matches = re.findall(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:segundos?|segs?|secs?|seconds?|s)\b',
+                             str(job.get('brief') or ''), flags=re.I)
+        if len(matches) != 1:
+            return None
+        explicit = matches[0].replace(',', '.')
+    try:
+        seconds = float(explicit)
+    except (TypeError, ValueError):
+        raise ProductionIssue('duration_invalid', 'La duración solicitada no es válida para este pedido.') from None
+    if isinstance(explicit, bool) or not 5 <= seconds <= 180:
+        raise ProductionIssue('duration_invalid', 'La duración solicitada debe estar entre 5 y 180 segundos para este pedido.')
+    return seconds
 
 
 def prepare_workspace(root, snapshot, workspace, run_id):
@@ -197,6 +333,8 @@ def prepare_workspace(root, snapshot, workspace, run_id):
     shutil.copyfile(music, target)
     job = snapshot['job']
     brief = {key: job.get(key) for key in ('id', 'title', 'brief', 'references')}
+    brief['requestedScript'] = str(job.get('script') or '')
+    brief['requested_duration_seconds'] = requested_duration(job)
     brief.update(files=files, reference_images=reference_images, run_id=run_id, policy='one_per_account_per_day_without_human_approval')
     brief['input_fingerprint'] = hashlib.sha256(json.dumps(brief, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     write_json(workspace / 'brief.json', brief)
@@ -237,7 +375,10 @@ def run_codex(command, workspace, log_path, should_stop=lambda: False, timeout=T
                     raise AppError('La producción superó el tiempo de ejecución y requiere revisión.')
                 time.sleep(1)
             if process.returncode != 0:
-                raise AppError('Codex no completó la producción. Revisá el registro local del pedido.')
+                blocked = execution_blocker(log_path)
+                if blocked:
+                    raise blocked
+                raise ProductionIssue('execution_failed', 'La herramienta de producción terminó con un error. El equipo debe revisar el registro local del pedido.')
         finally:
             stop_child(process)
 
@@ -257,10 +398,27 @@ def load_json(path, max_bytes=250000):
 
 def validate_output(workspace, runner=subprocess.run):
     workspace = Path(workspace).resolve()
-    qa = load_json(safe_target(workspace, 'output/QA.json'))
-    result = load_json(safe_target(workspace, 'result.json'))
-    if result.get('status') != 'ready' or qa.get('status') != 'ready':
-        raise AppError('La producción necesita material o herramientas adicionales; revisá output/QA.json.')
+    log_path = workspace.parent.parent / 'receipts' / (workspace.name + '.codex.log')
+    try:
+        result = load_json(safe_target(workspace, 'result.json'))
+    except AppError:
+        blocked = execution_blocker(log_path)
+        if blocked:
+            raise blocked
+        raise ProductionIssue('result_missing', 'La herramienta terminó sin un resultado de producción válido. No se generó una entrega verificable.') from None
+    if result.get('status') == 'needs_material':
+        raise needs_material_issue(result.get('summary'), log_path)
+    if result.get('status') != 'ready':
+        raise ProductionIssue('result_invalid', 'El resultado de producción tiene un estado inválido. No se habilitó ninguna entrega.')
+    try:
+        qa = load_json(safe_target(workspace, 'output/QA.json'))
+    except AppError:
+        blocked = execution_blocker(log_path)
+        if blocked:
+            raise blocked
+        raise ProductionIssue('qa_missing', 'La producción informó que terminó, pero falta el reporte de revisión del export. El reel todavía no es entregable.') from None
+    if qa.get('status') != 'ready':
+        raise needs_material_issue(qa.get('summary'), log_path)
     brief = load_json(safe_target(workspace, 'brief.json'))
     if qa.get('input_fingerprint') != brief.get('input_fingerprint') or qa.get('blocking_issues') != []:
         raise AppError('La revisión no corresponde a los insumos o conserva defectos bloqueantes.')
@@ -324,8 +482,14 @@ def validate_output(workspace, runner=subprocess.run):
         raise AppError('El reel no tiene streams de video y audio válidos.') from None
     if (video.get('width'), video.get('height'), video.get('codec_name'), audio.get('codec_name')) != (1080, 1920, 'h264', 'aac') or not 29 <= fps <= 31:
         raise AppError('El reel no cumple 1080×1920, H.264, AAC y 30 fps.')
-    if not 20 <= duration <= 180 or (not 60 <= duration <= 75 and not str(qa.get('duration_reason', '')).strip()):
+    requested = brief.get('requested_duration_seconds')
+    minimum = 5 if requested is not None else 20
+    if not minimum <= duration <= 180 or (not 60 <= duration <= 75 and not str(qa.get('duration_reason', '')).strip()):
         raise AppError('La duración no cumple el perfil o falta su justificación.')
+    if requested is not None:
+        target = requested_duration({'requested_duration_seconds': requested})
+        if abs(duration - target) > max(1.0, target * .05):
+            raise AppError('La duración del reel no respeta el tiempo solicitado en este pedido.')
     decode = runner(['ffmpeg', '-hide_banner', '-v', 'error', '-xerror', '-i', str(paths['reel.mp4']), '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], capture_output=True, text=True, timeout=600)
     if decode.returncode:
         raise AppError('La decodificación completa del reel falló.')
@@ -347,6 +511,15 @@ class Worker:
         self.validator = validator
         self.run_id = uuid.uuid4().hex
         self.current_job = None
+        self.production_run = None
+        self.state = 'idle'
+        self.phase = None
+        self.message = 'Ejecutor disponible para recibir pedidos.'
+        self.blocker = read_blocker(self.runtime)
+        self._status_lock = threading.RLock()
+        self._publish_lock = threading.Lock()
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = None
 
     def receipt_path(self, job_id):
         return self.runtime / 'receipts' / (validate_id(job_id) + '.json')
@@ -359,18 +532,88 @@ class Worker:
             return False
 
     def save_status(self, state):
-        alive, identity = process_probe(os.getpid())
-        write_json(self.runtime / 'worker.json', {'pid': os.getpid(), 'process_identity': identity,
-                   'worker_run_id': self.run_id, 'state': state, 'job_id': self.current_job, 'updated_at': now()})
+        with self._status_lock:
+            self.state = state
+        self.publish_status()
+
+    def transition(self, state, phase=None, message=None):
+        with self._status_lock:
+            self.state = state
+            self.phase = phase
+            self.message = message or PHASE_MESSAGES.get(phase) or ('Ejecutor detenido.' if state == 'stopped' else 'Ejecutor disponible para recibir pedidos.')
+        self.save_status(state)
+
+    def publish_status(self):
+        # Serialize heartbeat/stage posts so a delayed old phase cannot overtake a new one.
+        with self._publish_lock:
+            with self._status_lock:
+                body = {'state': self.state, 'jobId': self.current_job, 'runId': self.production_run,
+                        'phase': self.phase, 'message': self.message}
+                blocker = self.blocker
+            _, identity = process_probe(os.getpid())
+            local = {'pid': os.getpid(), 'process_identity': identity, 'worker_run_id': self.run_id,
+                     'state': body['state'], 'job_id': body['jobId'], 'run_id': body['runId'],
+                     'phase': body['phase'], 'message': body['message'], 'blocked': blocker is not None,
+                     'blocker_code': blocker.get('code') if blocker else None, 'updated_at': now()}
+            write_json(self.runtime / 'worker.json', local)
+            try:
+                self.portal.call('/worker-status', body)
+            except Exception:
+                # Local status remains truthful. Failure to report must not replay a production.
+                local['status_delivery'] = 'unconfirmed'
+                write_json(self.runtime / 'worker.json', local)
+
+    def _heartbeat_loop(self):
+        while not self._heartbeat_stop.wait(INTERVAL):
+            try:
+                self.publish_status()
+            except (OSError, ValueError):
+                pass
+
+    def start_heartbeat(self):
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            return
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, name='portal-worker-status', daemon=True)
+        self._heartbeat_thread.start()
+
+    def stop_heartbeat(self):
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread:
+            self._heartbeat_thread.join(timeout=5)
+
+    def environment_blocked(self):
+        # Never clear the in-memory breaker by an incidental restart or missing file.
+        if self.blocker is None:
+            self.blocker = read_blocker(self.runtime)
+        return self.blocker is not None
+
+    def show_blocked(self):
+        blocker = self.blocker
+        if blocker:
+            self.transition('blocked', 'blocked', blocker['message'])
+
+    def block_environment(self, issue):
+        self.blocker = {'code': issue.code, 'message': str(issue), 'evidence': list(issue.evidence),
+                        'job_id': self.current_job, 'run_id': self.production_run, 'created_at': now(),
+                        'requires_intervention': True}
+        write_json(self.runtime / 'worker-blocker.json', self.blocker)
+        self.show_blocked()
 
     def process_one(self, candidate):
+        if self.environment_blocked():
+            self.show_blocked()
+            return {'state': 'blocked', 'code': self.blocker.get('code')}
         job_id = validate_id(candidate['id'])
         receipt_path = self.receipt_path(job_id)
         if candidate.get('state') != 'received' or receipt_path.exists():
             return {'id': job_id, 'state': 'skipped'}
         executable = find_codex()
         if not executable:
-            raise AppError('No se encontró la CLI nativa de Codex.')
+            issue = ProductionIssue('codex_unavailable', 'No está disponible la herramienta local de producción. El ejecutor necesita una corrección técnica antes de continuar.',
+                                    environment_blocked=True, evidence=('native_codex_missing',))
+            self.block_environment(issue)
+            return {'id': job_id, 'state': 'blocked', 'code': issue.code}
         production_run = uuid.uuid4().hex
         receipt = {'job_id': job_id, 'run_id': production_run, 'state': 'claim_pending', 'created_at': now()}
         # A lost claim response is durable. Subsequent loops never start this job again blindly.
@@ -380,25 +623,34 @@ class Worker:
         except Exception:
             receipt['state'] = 'claim_unknown'
             write_json(receipt_path, receipt)
-            raise AppError('El reclamo del pedido quedó incierto. No se inició Codex ni se reintentará automáticamente.') from None
+            issue = ProductionIssue('claim_unknown', SAFE_CLAIM_UNKNOWN, environment_blocked=True,
+                                    evidence=('claim_response_unconfirmed',))
+            self.block_environment(issue)
+            raise issue from None
         if claimed.get('run_id') != production_run or claimed.get('state') != 'producing':
             receipt['state'] = 'claim_mismatch'
             write_json(receipt_path, receipt)
-            raise AppError('El reclamo no coincide con esta ejecución.')
+            issue = ProductionIssue('claim_unknown', SAFE_CLAIM_UNKNOWN, environment_blocked=True,
+                                    evidence=('claim_response_mismatch',))
+            self.block_environment(issue)
+            raise issue
         receipt.update(state='claimed', claimed_at=now())
         write_json(receipt_path, receipt)
         self.current_job = job_id
+        self.production_run = production_run
         try:
-            self.save_status('producing')
+            self.transition('busy', 'preparing')
             pulled = self.portal.pull(job_id)
             snapshot = load_json(pulled['snapshot'], max_bytes=2_000_000)
             workspace = self.runtime / 'workspaces' / job_id
             prepare_workspace(self.root, snapshot, workspace, production_run)
             receipt.update(state='running', workspace=str(workspace), started_at=now())
             write_json(receipt_path, receipt)
+            self.transition('busy', 'generating')
             with activity(self.root, '09-montaje', 'Producción de reel del portal', job_id=job_id, source='local_command'):
                 self.executor(codex_command(executable, workspace, workspace / 'result.json'), workspace,
                               self.runtime / 'receipts' / (job_id + '.codex.log'), self.requested_stop)
+            self.transition('busy', 'checking')
             with activity(self.root, '11-control-calidad', 'Verificación técnica de reel del portal', job_id=job_id, source='local_command'):
                 paths, verification = self.validator(workspace)
             receipt.update(state='verified', video_sha256=verification['video_sha256'], verified_at=now())
@@ -407,6 +659,7 @@ class Worker:
             current = self.portal.get(job_id)['job']
             if current.get('run_id') != production_run or current.get('state') != 'producing':
                 raise AppError('El pedido cambió durante la producción; la entrega quedó detenida.')
+            self.transition('busy', 'uploading')
             script = self.portal.script(job_id, paths['guion.txt'])
             receipt.update(state='script_sent', script_revision=script['script_revision'])
             write_json(receipt_path, receipt)
@@ -417,8 +670,15 @@ class Worker:
             write_json(receipt_path, receipt)
             return {'id': job_id, 'state': 'delivered'}
         except Exception as error:
-            receipt.update(state='needs_attention', finished_at=now(), error_type=type(error).__name__)
+            blocked = execution_blocker(self.runtime / 'receipts' / (job_id + '.codex.log'))
+            if blocked and not isinstance(error, ProductionIssue):
+                error = blocked
+            code = error.code if isinstance(error, ProductionIssue) else 'production_failed'
+            feedback = str(error) if isinstance(error, AppError) else 'La producción no pudo completarse. El equipo debe revisar el registro técnico.'
+            receipt.update(state='needs_attention', finished_at=now(), error_type=type(error).__name__, error_code=code, message=feedback)
             write_json(receipt_path, receipt)
+            if isinstance(error, ProductionIssue) and error.environment_blocked:
+                self.block_environment(error)
             # Reconcile a lost delivery response before marking an error, never repeat the upload.
             try:
                 current = self.portal.get(job_id)['job']
@@ -427,7 +687,6 @@ class Worker:
                     write_json(receipt_path, receipt)
                     return {'id': job_id, 'state': 'delivered', 'reconciled': True}
                 if current.get('run_id') == production_run and current.get('state') in ('producing', 'script_approved'):
-                    feedback = str(error) if isinstance(error, AppError) else 'La producción no pudo completarse. El equipo debe revisar el registro técnico.'
                     self.portal.call(f'/jobs/{job_id}/production-error', {'revision': current['revision'], 'runId': production_run, 'feedback': feedback[:1500]})
             except Exception:
                 receipt['remote_state_unknown'] = True
@@ -435,9 +694,16 @@ class Worker:
             return {'id': job_id, 'state': receipt['state']}
         finally:
             self.current_job = None
-            self.save_status('idle')
+            self.production_run = None
+            if self.environment_blocked():
+                self.show_blocked()
+            else:
+                self.transition('idle')
 
     def once(self):
+        if self.environment_blocked():
+            self.show_blocked()
+            return {'state': 'blocked', 'code': self.blocker.get('code')}
         for candidate in reversed(self.portal.list()):
             if self.requested_stop():
                 return None
@@ -448,7 +714,8 @@ class Worker:
     def run(self, once=False):
         self.runtime.mkdir(parents=True, exist_ok=True)
         with Store(self.root / 'runtime').lock('portal-worker'):
-            self.save_status('idle')
+            self.show_blocked() if self.environment_blocked() else self.transition('idle')
+            self.start_heartbeat()
             try:
                 while not self.requested_stop():
                     try:
@@ -459,24 +726,35 @@ class Worker:
                         print(json.dumps({'state': 'connection_or_claim_error', 'error_type': type(error).__name__}), flush=True)
                     if once:
                         break
-                    self.save_status('idle')
+                    if self.environment_blocked():
+                        self.show_blocked()
+                    else:
+                        self.transition('idle')
                     for _ in range(INTERVAL):
                         if self.requested_stop():
                             break
                         time.sleep(1)
             finally:
-                self.save_status('stopped')
+                self.stop_heartbeat()
+                self.transition('stopped', 'blocked' if self.environment_blocked() else None,
+                                self.blocker['message'] if self.blocker else 'Ejecutor detenido.')
 
 
 def read_status(root):
-    path = Path(root) / 'runtime/portal/worker.json'
-    if not path.is_file():
-        return {'state': 'not_started', 'running': False}
-    value = load_json(path)
-    alive, identity = process_probe(value.get('pid'))
-    value['running'] = alive is True and bool(identity) and identity == value.get('process_identity') and value.get('state') != 'stopped'
-    if not value['running'] and value.get('state') != 'stopped':
-        value['state'] = 'interrupted'
+    runtime = Path(root) / 'runtime/portal'
+    path = runtime / 'worker.json'
+    value = load_json(path) if path.is_file() else {'state': 'not_started', 'running': False}
+    if path.is_file():
+        alive, identity = process_probe(value.get('pid'))
+        value['running'] = alive is True and bool(identity) and identity == value.get('process_identity') and value.get('state') != 'stopped'
+        if not value['running'] and value.get('state') != 'stopped':
+            value['state'] = 'interrupted'
+    blocker = read_blocker(runtime)
+    value['blocked'] = blocker is not None
+    if blocker:
+        value.update(process_state=value['state'], state='blocked', phase='blocked', message=blocker['message'],
+                     blocker_code=blocker.get('code'), blocker_job_id=blocker.get('job_id'),
+                     blocker_run_id=blocker.get('run_id'), requires_intervention=True)
     return value
 
 
@@ -510,24 +788,107 @@ def stop(root):
     return status
 
 
+def resume(root, job_id, portal=None):
+    """Explicit recovery of a proven pre-render environment failure; never an automatic retry."""
+    root = Path(root).resolve()
+    if read_status(root).get('running'):
+        raise AppError('Detené el ejecutor antes de preparar la reanudación controlada.')
+    with Store(root / 'runtime').lock('portal-worker'):
+        return _resume_locked(root, job_id, portal)
+
+
+def _resume_locked(root, job_id, portal):
+    root = Path(root).resolve()
+    runtime = root / 'runtime/portal'
+    job_id = validate_id(job_id)
+    if read_status(root).get('running'):
+        raise AppError('Detené el ejecutor antes de preparar la reanudación controlada.')
+    marker_path = safe_target(runtime, f'resumptions/{job_id}.json')
+    if marker_path.exists():
+        raise AppError('Ya existe un intento de reanudación. Revisá su recibo; no se repetirá automáticamente.')
+    receipt_path = safe_target(runtime, f'receipts/{job_id}.json')
+    log_path = safe_target(runtime, f'receipts/{job_id}.codex.log')
+    workspace = safe_target(runtime, f'workspaces/{job_id}')
+    receipt = load_json(receipt_path)
+    if receipt.get('job_id') != job_id or receipt.get('state') != 'needs_attention':
+        raise AppError('Solo se puede reanudar un fallo local identificado en needs_attention.')
+    if any(receipt.get(key) for key in ('video_sha256', 'verified_at', 'script_revision', 'delivery', 'reconciled')):
+        raise AppError('Hay evidencia de verificación o carga previa. Esta recuperación no admite repetirla.')
+    issue = execution_blocker(log_path)
+    if not issue or issue.code != 'execution_blocked':
+        raise AppError('No se acreditó un bloqueo de ejecución previo al montaje.')
+    if not workspace.is_dir():
+        raise AppError('Falta el espacio original que debe conservarse al reanudar.')
+    output = safe_target(workspace, 'output')
+    if output.is_dir() and any(path.suffix.lower() == '.mp4' for path in output.rglob('*')):
+        raise AppError('Existe un MP4 producido. No se reanuda sin revisar esa entrega.')
+    run_id = validate_id(str(receipt.get('run_id') or ''))
+    archive = safe_target(runtime, f'attempts/{job_id}/{run_id}')
+    if archive.exists():
+        raise AppError('Ya existe un archivo de este intento. Revisalo antes de continuar.')
+    connection = portal or Portal(root=root)
+    job = connection.get(job_id)['job']
+    if job.get('state') != 'needs_attention' or job.get('run_id') != run_id:
+        raise AppError('El pedido remoto no coincide con el intento fallido que se quiere reanudar.')
+    marker = {'job_id': job_id, 'run_id': run_id, 'state': 'resume_pending', 'created_at': now(),
+              'reason': 'execution_blocked_after_environment_correction', 'evidence': list(issue.evidence)}
+    write_json(marker_path, marker)
+    try:
+        result = connection.call(f'/jobs/{job_id}/retry', {'revision': job['revision'], 'runId': run_id,
+            'reason': 'Corrección del backend local de sandbox; reanudación controlada del mismo pedido.'})
+        confirmed = result.get('job', {})
+        if confirmed.get('id') != job_id or confirmed.get('state') != 'received' or confirmed.get('run_id') is not None:
+            raise AppError('La respuesta de reanudación no acredita el estado esperado.')
+    except Exception:
+        marker.update(state='resume_unknown', updated_at=now())
+        write_json(marker_path, marker)
+        raise AppError('La reanudación remota quedó incierta. Se conservaron los archivos y no se repetirá el pedido.') from None
+    marker.update(state='remote_confirmed', updated_at=now())
+    write_json(marker_path, marker)
+    try:
+        archive.mkdir(parents=True)
+        for source, name in ((workspace, 'workspace'), (receipt_path, 'receipt.json'), (log_path, 'codex.log')):
+            # Recheck both absolute paths immediately before every move; all remain in this runtime.
+            checked_source = safe_target(runtime, source.relative_to(runtime).as_posix())
+            target = safe_target(runtime, (archive / name).relative_to(runtime).as_posix())
+            checked_source.rename(target)
+    except Exception:
+        marker.update(state='archive_interrupted', updated_at=now())
+        write_json(marker_path, marker)
+        raise AppError('El portal confirmó la reanudación, pero el archivo local quedó incompleto. No inicies el ejecutor antes de reconciliarlo.') from None
+    marker.update(state='complete', updated_at=now(), archive=str(archive))
+    write_json(marker_path, marker)
+    return {'id': job_id, 'state': 'received', 'previous_run_id': run_id, 'archive': str(archive),
+            'worker_started': False, 'blocker_preserved': read_blocker(runtime) is not None}
+
+
 def check(root):
     root = Path(root)
+    blocker = read_blocker(root / 'runtime/portal')
     return {'codex_available': bool(find_codex()), 'ffmpeg_available': bool(shutil.which('ffmpeg')),
             'ffprobe_available': bool(shutil.which('ffprobe')), 'portal_connection_present': (root / 'runtime/portal.private.json').is_file(),
             'music_present': (root / MUSIC_PATH).is_file(), 'poll_seconds': INTERVAL,
-            'mode': 'serial_local_codex_without_human_approval', 'live_generation_tested': False}
+            'mode': 'serial_local_codex_without_human_approval', 'live_generation_tested': False,
+            'blocked': blocker is not None, 'blocker_code': blocker.get('code') if blocker else None,
+            'blocker_message': blocker.get('message') if blocker else None}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('check', 'start', 'stop', 'status', 'run', 'once'))
+    parser.add_argument('command', choices=('check', 'start', 'stop', 'status', 'run', 'once', 'resume'))
+    parser.add_argument('job', nargs='?')
     args = parser.parse_args()
     root = Config().root
     try:
         if args.command in ('run', 'once'):
             Worker(root=root).run(once=args.command == 'once')
             return 0
-        result = {'check': check, 'start': start, 'stop': stop, 'status': read_status}[args.command](root)
+        if args.command == 'resume':
+            if not args.job:
+                raise AppError('Indicá el pedido que se quiere reanudar.')
+            result = resume(root, args.job)
+        else:
+            result = {'check': check, 'start': start, 'stop': stop, 'status': read_status}[args.command](root)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (AppError, OSError, ValueError) as error:

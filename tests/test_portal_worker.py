@@ -5,13 +5,15 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
 
 from marketing.config import AppError
-from marketing.portal_worker import (MUSIC_PATH, SOURCE_FILES, Worker, clean_environment, codex_command,
-                                     prepare_workspace, read_status, safe_target, validate_output)
+from marketing.portal_worker import (MUSIC_PATH, SOURCE_FILES, ProductionIssue, Worker, clean_environment, codex_command,
+                                     execution_blocker, prepare_workspace, read_status, record_environment_blocker,
+                                     requested_duration, resume, safe_target, start, validate_output)
 from marketing.store import file_digest, write_json
 
 
@@ -80,6 +82,46 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertNotIn('--model', command)
         self.assertNotIn('-m', command)
 
+    def test_windows_backend_is_explicit_without_relaxing_sandbox(self):
+        for platform in ('nt','posix'):
+            with self.subTest(platform=platform), patch('marketing.portal_worker.os.name', platform):
+                command = codex_command('codex.exe', self.root, self.root / 'result.json')
+                self.assertEqual('windows.sandbox="elevated"' in command, platform == 'nt')
+                self.assertIn('workspace-write',command)
+                self.assertIn('approval_policy="never"',command)
+                self.assertIn('sandbox_workspace_write.network_access=false',command)
+                self.assertIn('--ignore-user-config',command)
+
+    def test_explicit_request_can_use_15_seconds_without_changing_default(self):
+        self.assertEqual(requested_duration({'brief':'Quiero un reel de 15 segundos'}),15)
+        self.assertEqual(requested_duration({'requested_duration_seconds':15}),15)
+        self.assertIsNone(requested_duration({'brief':'Un reel corto'}))
+        for invalid in (4,181,True,'bad'):
+            with self.subTest(invalid=invalid),self.assertRaises(ProductionIssue):
+                requested_duration({'requested_duration_seconds':invalid})
+        root,qa,runner = self.valid_output()
+        brief = json.loads((root / 'brief.json').read_text())
+        brief['requested_duration_seconds'] = 15
+        write_json(root / 'brief.json',brief)
+        qa['duration_reason'] = 'Duración de 15 segundos solicitada por el cliente.'
+        write_json(root / 'output/QA.json',qa)
+        def shorter(command,**kwargs):
+            result = runner(command,**kwargs)
+            if command[0] == 'ffprobe':
+                metadata = json.loads(result.stdout)
+                metadata['format']['duration'] = '15'
+                result.stdout = json.dumps(metadata)
+            return result
+        self.assertEqual(validate_output(root,shorter)[1]['duration_seconds'],15)
+        brief['requested_duration_seconds'] = None
+        write_json(root / 'brief.json',brief)
+        with self.assertRaisesRegex(AppError,'duración'):
+            validate_output(root,shorter)
+        brief['requested_duration_seconds'] = 25
+        write_json(root / 'brief.json',brief)
+        with self.assertRaisesRegex(AppError,'tiempo solicitado'):
+            validate_output(root,shorter)
+
     def test_output_validation_executes_decode_and_preserves_review_limits(self):
         root, qa, runner = self.valid_output()
         calls = []
@@ -142,7 +184,8 @@ class PortalWorkerTests(unittest.TestCase):
         (project / '.env').write_text('private')
         other = project / 'content/material/other-private.mp4'
         other.write_bytes(b'unrelated recording')
-        snapshot = {'job': {'id': 'job123', 'title': 'Test', 'brief': 'Client data', 'references': []}, 'local_files': [str(source)]}
+        snapshot = {'job': {'id': 'job123', 'title': 'Test', 'brief': 'Reel de 15 segundos',
+                            'script':'Guion manual vigente del cliente.', 'references': []}, 'local_files': [str(source)]}
         reference = project / 'runtime/portal/job123/references/pin.jpg'
         reference.parent.mkdir()
         reference.write_bytes(b'reference-only-image')
@@ -155,6 +198,8 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertFalse((workspace / 'runtime/portal.private.json').exists())
         self.assertFalse((workspace / 'content/material/other-private.mp4').exists())
         self.assertTrue(result['input_fingerprint'])
+        self.assertEqual(result['requestedScript'],'Guion manual vigente del cliente.')
+        self.assertEqual(result['requested_duration_seconds'],15)
         self.assertEqual(result['reference_images'][0]['role'], 'reference_only')
         self.assertEqual((workspace / 'references/pin.jpg').read_bytes(), b'reference-only-image')
         with self.assertRaisesRegex(AppError, 'Ya existe'):
@@ -178,9 +223,16 @@ class PortalWorkerTests(unittest.TestCase):
         with patch('marketing.portal_worker.find_codex', return_value='codex.exe'):
             with self.assertRaisesRegex(AppError, 'incierto'):
                 worker.process_one(job)
-            self.assertEqual(worker.process_one(job)['state'], 'skipped')
-        self.assertEqual(len(calls), 1)
+            self.assertEqual(worker.process_one(job)['state'], 'blocked')
+        self.assertEqual(sum(path.endswith('/claim') for path,_ in calls), 1)
         self.assertEqual(json.loads(worker.receipt_path('job123').read_text())['state'], 'claim_unknown')
+        blocker = json.loads((self.root / 'runtime/portal/worker-blocker.json').read_text())
+        self.assertEqual(blocker['code'],'claim_unknown')
+        statuses = [body for path,body in calls if path == '/worker-status']
+        self.assertTrue(statuses)
+        self.assertTrue(all(body['state']=='blocked' and body['jobId'] is None and body['runId'] is None for body in statuses))
+        new_worker = Worker(portal=portal)
+        self.assertEqual(new_worker.once()['state'],'blocked')
 
     def test_delivered_job_is_never_claimed(self):
         portal, calls = self.fake_portal()
@@ -238,6 +290,270 @@ class PortalWorkerTests(unittest.TestCase):
                 self.assertEqual(receipt['state'], 'delivered')
                 if lost:
                     self.assertTrue(receipt['reconciled'])
+
+    def test_needs_material_result_is_read_before_missing_qa(self):
+        workspace = self.root / 'portal/workspaces/job123'
+        workspace.mkdir(parents=True)
+        write_json(workspace / 'result.json', {'status': 'needs_material', 'summary': 'Falta una grabación de voz. Bearer PRIVATE-TOKEN D:/Private/source.wav'})
+        with self.assertRaises(ProductionIssue) as caught:
+            validate_output(workspace)
+        self.assertEqual(caught.exception.code, 'needs_material')
+        self.assertIn('grabación de voz', str(caught.exception))
+        self.assertNotIn('PRIVATE', str(caught.exception))
+        self.assertNotIn('QA.json', str(caught.exception))
+
+    def blocked_log(self, workspace):
+        log = workspace.parent.parent / 'receipts' / (workspace.name + '.codex.log')
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text('OpenAI Codex\nsandbox: read-only\nfunctions.exec_command\nRejected("command rejected: blocked by policy")\nPRIVATE-CLIENT-PROMPT', encoding='utf-8')
+        return log
+
+    def test_real_log_markers_classify_execution_blocked_without_qa(self):
+        workspace = self.root / 'portal/workspaces/job123'
+        workspace.mkdir(parents=True)
+        write_json(workspace / 'result.json', {'status': 'needs_material', 'summary': 'No pude iniciar.'})
+        self.blocked_log(workspace)
+        with self.assertRaises(ProductionIssue) as caught:
+            validate_output(workspace)
+        self.assertEqual(caught.exception.code, 'execution_blocked')
+        self.assertTrue(caught.exception.environment_blocked)
+        self.assertIn('modo de solo lectura', str(caught.exception))
+        self.assertEqual(caught.exception.evidence, ('sandbox_read_only', 'exec_rejected_by_policy'))
+        self.assertNotIn('PRIVATE-CLIENT', str(caught.exception))
+
+    def test_execution_blocked_is_detected_when_result_is_missing(self):
+        workspace = self.root / 'portal/workspaces/job123'
+        workspace.mkdir(parents=True)
+        self.blocked_log(workspace)
+        with self.assertRaises(ProductionIssue) as caught:
+            validate_output(workspace)
+        self.assertEqual(caught.exception.code, 'execution_blocked')
+
+    def test_summary_or_readonly_header_alone_does_not_block_all_jobs(self):
+        log = self.root / 'log.txt'
+        for content in ('sandbox: read-only\nNo output', 'sandbox: workspace-write\nfunctions.exec_command\nRejected: blocked by policy',
+                        'The user said sandbox: read-only and exec_command Rejected blocked by policy'):
+            log.write_text(content)
+            self.assertIsNone(execution_blocker(log))
+
+    def test_heartbeat_continues_during_long_phase_and_contains_only_contract_fields(self):
+        calls = []
+        tick = threading.Event()
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root))
+        def post(path, body):
+            calls.append((path, dict(body)))
+            if len(calls) >= 2:
+                tick.set()
+            return {'ok': True}
+        portal.call = post
+        worker = Worker(portal=portal)
+        worker.current_job, worker.production_run = 'job123', 'run123'
+        with patch('marketing.portal_worker.INTERVAL', .02):
+            worker.transition('busy', 'generating')
+            worker.start_heartbeat()
+            try:
+                self.assertTrue(tick.wait(1))
+            finally:
+                worker.stop_heartbeat()
+        self.assertGreaterEqual(len(calls), 2)
+        for path, body in calls:
+            self.assertEqual(path, '/worker-status')
+            self.assertEqual(set(body), {'state', 'jobId', 'runId', 'phase', 'message'})
+            self.assertEqual(body['state'], 'busy')
+            self.assertEqual(body['phase'], 'generating')
+            self.assertEqual(body['jobId'], 'job123')
+            self.assertEqual(body['runId'], 'run123')
+
+    def test_all_busy_phases_and_idle_stopped_are_reported(self):
+        calls = []
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root), call=lambda p,b:calls.append((p,b)))
+        worker = Worker(portal=portal)
+        worker.transition('idle')
+        for phase in ('preparing', 'generating', 'checking', 'uploading'):
+            worker.transition('busy', phase)
+        worker.transition('stopped')
+        self.assertEqual([body['phase'] for _,body in calls], [None,'preparing','generating','checking','uploading',None])
+        self.assertEqual(calls[-1][1]['state'], 'stopped')
+        local = json.loads((self.root / 'runtime/portal/worker.json').read_text())
+        self.assertEqual(local['state'], 'stopped')
+        self.assertEqual(local['message'], 'Ejecutor detenido.')
+
+    def test_failed_heartbeat_keeps_local_state_without_throwing(self):
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root))
+        portal.call = lambda *args: (_ for _ in ()).throw(OSError('private network diagnostic'))
+        worker = Worker(portal=portal)
+        worker.transition('busy', 'checking')
+        local = json.loads((self.root / 'runtime/portal/worker.json').read_text())
+        self.assertEqual(local['phase'], 'checking')
+        self.assertEqual(local['status_delivery'], 'unconfirmed')
+        self.assertNotIn('private network', json.dumps(local))
+
+    def test_persistent_blocker_prevents_acquiring_new_jobs_after_restart(self):
+        write_json(self.root / 'runtime/portal/worker-blocker.json', {'code':'execution_blocked','job_id':'job123','run_id':'run123'})
+        calls = []
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root), call=lambda p,b:calls.append(p),
+                                       list=lambda: self.fail('Blocked worker must not list or claim jobs'))
+        worker = Worker(portal=portal)
+        self.assertEqual(worker.once()['state'], 'blocked')
+        self.assertEqual(worker.process_one({'id':'newjob','state':'received'})['state'], 'blocked')
+        self.assertTrue(all(path == '/worker-status' for path in calls))
+        self.assertTrue((self.root / 'runtime/portal/worker-blocker.json').exists())
+
+    def test_start_allows_blocked_monitor_without_clearing_blocker(self):
+        marker = self.root / 'runtime/portal/worker-blocker.json'
+        write_json(marker, {'code':'execution_blocked','job_id':'job123','run_id':'run123'})
+        before = marker.read_bytes()
+        with patch('marketing.portal_worker.read_status', side_effect=[{'state':'blocked','running':False},
+                                                                       {'state':'blocked','running':True,'blocked':True}]), \
+             patch('marketing.portal_worker.subprocess.Popen') as process:
+            self.assertTrue(start(self.root)['blocked'])
+            process.assert_called_once()
+            self.assertEqual(process.call_args.args[0][-1], 'run')
+        self.assertEqual(marker.read_bytes(), before)
+
+    def test_record_blocker_uses_only_existing_receipt_and_real_log(self):
+        workspace = self.root / 'runtime/portal/workspaces/job123'
+        workspace.mkdir(parents=True)
+        self.blocked_log(workspace)
+        receipt = self.root / 'runtime/portal/receipts/job123.json'
+        write_json(receipt, {'job_id':'job123','run_id':'run123','state':'needs_attention'})
+        before = receipt.read_bytes()
+        blocker = record_environment_blocker(self.root, 'job123')
+        self.assertEqual(blocker['code'],'execution_blocked')
+        self.assertEqual(blocker['run_id'],'run123')
+        self.assertEqual(blocker['evidence'], ['sandbox_read_only','exec_rejected_by_policy'])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(record_environment_blocker(self.root, 'job123'), blocker)
+        self.assertNotIn('PRIVATE-CLIENT',json.dumps(blocker))
+
+    def test_record_blocker_rejects_unproven_or_delivered_jobs(self):
+        receipt = self.root / 'runtime/portal/receipts/job123.json'
+        write_json(receipt, {'job_id':'job123','run_id':'run123','state':'needs_attention'})
+        with self.assertRaises(AppError):
+            record_environment_blocker(self.root, 'job123')
+        self.assertFalse((self.root / 'runtime/portal/worker-blocker.json').exists())
+        workspace = self.root / 'runtime/portal/workspaces/job123'
+        workspace.mkdir(parents=True)
+        self.blocked_log(workspace)
+        write_json(receipt, {'job_id':'job123','run_id':'run123','state':'delivered'})
+        with self.assertRaises(AppError):
+            record_environment_blocker(self.root, 'job123')
+        self.assertFalse((self.root / 'runtime/portal/worker-blocker.json').exists())
+
+    def test_environment_failure_is_persisted_and_reported_before_next_job(self):
+        state = {'id':'job123','state':'received','revision':1}
+        calls = []
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root))
+        def post(path, body):
+            calls.append((path,dict(body)))
+            if path.endswith('/claim'):
+                state.update(state='producing',run_id=body['runId'])
+                return {'job':dict(state)}
+            if path.endswith('/production-error'):
+                state['state']='needs_attention'
+            return {'ok':True}
+        portal.call = post
+        portal.get = lambda job:{'job':dict(state)}
+        snapshot = self.root / 'snapshot.json'
+        write_json(snapshot, {'job':dict(state)})
+        portal.pull = lambda job:{'snapshot':str(snapshot)}
+        def blocked_executor(command,workspace,log_path,stop):
+            workspace.mkdir(parents=True)
+            self.blocked_log(workspace)
+            raise AppError('No se pudo generar el archivo.')
+        worker = Worker(portal=portal,executor=blocked_executor,validator=lambda ws:self.fail('No validation after execution failure'))
+        with patch('marketing.portal_worker.find_codex',return_value='codex.exe'), \
+             patch('marketing.portal_worker.prepare_workspace'), \
+             patch('marketing.portal_worker.activity',return_value=__import__('contextlib').nullcontext()):
+            result = worker.process_one(dict(state))
+            blocked = worker.process_one({'id':'newjob','state':'received','revision':0})
+        self.assertEqual(result['state'],'needs_attention')
+        self.assertEqual(blocked['state'],'blocked')
+        receipt = json.loads(worker.receipt_path('job123').read_text())
+        self.assertEqual(receipt['error_code'],'execution_blocked')
+        blocker = json.loads((self.root / 'runtime/portal/worker-blocker.json').read_text())
+        self.assertEqual(blocker['code'],'execution_blocked')
+        self.assertEqual(blocker['job_id'],'job123')
+        self.assertTrue(blocker['requires_intervention'])
+        errors = [body for path,body in calls if path.endswith('/production-error')]
+        self.assertEqual(len(errors),1)
+        self.assertIn('rechazó la ejecución',errors[0]['feedback'])
+        self.assertNotIn('PRIVATE-CLIENT',json.dumps(calls))
+        self.assertEqual(sum(path.endswith('/claim') for path,_ in calls),1)
+
+    def test_stopped_status_keeps_environment_blocker_visible(self):
+        write_json(self.root / 'runtime/portal/worker.json', {'pid':123,'process_identity':'old','state':'stopped'})
+        write_json(self.root / 'runtime/portal/worker-blocker.json', {'code':'execution_blocked','job_id':'job123','run_id':'run123'})
+        with patch('marketing.portal_worker.process_probe', return_value=(False,None)):
+            status = read_status(self.root)
+        self.assertFalse(status['running'])
+        self.assertEqual(status['state'],'blocked')
+        self.assertEqual(status['process_state'],'stopped')
+        self.assertEqual(status['phase'],'blocked')
+        self.assertEqual(status['blocker_code'],'execution_blocked')
+
+    def resumable_fixture(self, lost_response=False):
+        workspace = self.root / 'runtime/portal/workspaces/job123'
+        (workspace / 'output').mkdir(parents=True)
+        (workspace / 'brief.json').write_text('{}')
+        self.blocked_log(workspace)
+        write_json(self.root / 'runtime/portal/receipts/job123.json',
+                   {'job_id':'job123','run_id':'run123','state':'needs_attention'})
+        calls=[]
+        def call(path,body):
+            marker = json.loads((self.root / 'runtime/portal/resumptions/job123.json').read_text())
+            self.assertEqual(marker['state'],'resume_pending')
+            calls.append((path,body))
+            if lost_response:
+                raise OSError('unknown remote outcome')
+            return {'job':{'id':'job123','state':'received','run_id':None}}
+        portal=types.SimpleNamespace(get=lambda job:{'job':{'id':job,'state':'needs_attention','run_id':'run123','revision':7}},call=call)
+        return workspace,portal,calls
+
+    def test_resume_archives_failed_attempt_only_after_remote_confirmation(self):
+        workspace,portal,calls = self.resumable_fixture()
+        write_json(self.root / 'runtime/portal/worker-blocker.json', {'code':'execution_blocked','job_id':'job123','run_id':'run123'})
+        result = resume(self.root,'job123',portal)
+        self.assertEqual(result['state'],'received')
+        self.assertFalse(result['worker_started'])
+        self.assertTrue(result['blocker_preserved'])
+        archive = self.root / 'runtime/portal/attempts/job123/run123'
+        for name in ('workspace/brief.json','receipt.json','codex.log'):
+            self.assertTrue((archive / name).is_file())
+        self.assertFalse(workspace.exists())
+        self.assertFalse((self.root / 'runtime/portal/receipts/job123.json').exists())
+        self.assertEqual(calls[0][0],'/jobs/job123/retry')
+        self.assertEqual(calls[0][1]['revision'],7)
+        self.assertEqual(calls[0][1]['runId'],'run123')
+        with self.assertRaisesRegex(AppError,'Ya existe'):
+            resume(self.root,'job123',portal)
+        self.assertEqual(len(calls),1)
+
+    def test_resume_lost_response_preserves_files_and_never_repeats(self):
+        workspace,portal,calls = self.resumable_fixture(lost_response=True)
+        with self.assertRaisesRegex(AppError,'incierta'):
+            resume(self.root,'job123',portal)
+        self.assertTrue(workspace.is_dir())
+        self.assertTrue((self.root / 'runtime/portal/receipts/job123.json').is_file())
+        marker = json.loads((self.root / 'runtime/portal/resumptions/job123.json').read_text())
+        self.assertEqual(marker['state'],'resume_unknown')
+        self.assertTrue(read_status(self.root)['blocked'])
+        with self.assertRaisesRegex(AppError,'Ya existe'):
+            resume(self.root,'job123',portal)
+        self.assertEqual(len(calls),1)
+
+    def test_resume_refuses_active_worker_render_or_verified_upload(self):
+        workspace,portal,calls = self.resumable_fixture()
+        with patch('marketing.portal_worker.read_status',return_value={'running':True}), self.assertRaisesRegex(AppError,'Detené'):
+            resume(self.root,'job123',portal)
+        (workspace / 'output/reel.mp4').write_bytes(b'produced')
+        with self.assertRaisesRegex(AppError,'MP4'):
+            resume(self.root,'job123',portal)
+        receipt = self.root / 'runtime/portal/receipts/job123.json'
+        write_json(receipt,{'job_id':'job123','run_id':'run123','state':'needs_attention','script_revision':1})
+        with self.assertRaisesRegex(AppError,'carga previa'):
+            resume(self.root,'job123',portal)
+        self.assertEqual(calls,[])
 
 
 if __name__ == '__main__':

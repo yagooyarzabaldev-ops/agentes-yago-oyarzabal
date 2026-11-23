@@ -360,7 +360,7 @@ def effective_run(record, current_time=None, probe_cache=None):
     return record
 
 
-def read_activity(root=ROOT):
+def read_activity(root=ROOT, *, include_injected=True):
     result = {'available': False, 'generated_at': now(),
               'heartbeat_interval_seconds': HEARTBEAT_INTERVAL_SECONDS,
               'stale_after_seconds': STALE_AFTER_SECONDS, 'runs': [], 'events': [], 'warnings': []}
@@ -371,11 +371,13 @@ def read_activity(root=ROOT):
         db = connect(path, read_only=True)
         try:
             with db:
-                rows = db.execute("SELECT * FROM runs ORDER BY status='active' DESC, started_at DESC LIMIT 500").fetchall()
+                run_filter = "" if include_injected else "WHERE source!='injected_client'"
+                event_filter = "" if include_injected else "WHERE r.source!='injected_client'"
+                rows = db.execute(f"SELECT * FROM runs {run_filter} ORDER BY status='active' DESC, started_at DESC LIMIT 500").fetchall()
                 events = db.execute('''SELECT e.*, r.agent_id, r.job_id, r.task, r.skill_id,
                                               r.skill_evidence, r.source
                                        FROM events e JOIN runs r ON e.run_id=r.run_id
-                                       ORDER BY e.event_id DESC LIMIT 200''').fetchall()
+                                       ''' + event_filter + ' ORDER BY e.event_id DESC LIMIT 200').fetchall()
         finally:
             db.close()
         cache = {}
