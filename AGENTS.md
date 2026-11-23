@@ -20,6 +20,8 @@ Las correcciones de la oficina del 21/11/2026 forman parte del flujo: decir **ag
 
 ## Equipo y ejecución
 
+**Coordinación integral — corrección de Yago del 22/11/2026:** leer y aplicar `production/COORDINACION-EDITORIAL.md` antes de delegar. Todos los agentes trabajan sobre la misma ficha de objetivo, idea central, evidencia, identidad, vocabulario, reloj y cierre. Cada entrega conserva decisiones anteriores, explica su aporte al relato y señala dependencias y pendientes al siguiente responsable. Gerencia comprueba las uniones y propaga las correcciones a todas las partes afectadas; no acepta piezas aisladas ni le traslada esa coordinación a Yago. La CLI carga el contrato común en cada agente y exporta `continuidad-editorial.json`; las huellas detectan entradas desactualizadas, pero no prueban coherencia semántica ni revisión perceptual.
+
 Los contratos están en `agents/`. El gerente usa especialistas según el trabajo: investigación, guion, referencias, dirección visual, voz, motion, montaje, música, control de calidad, copy y análisis. No inventar que se ejecutaron agentes, renders, escuchas o verificaciones. La CLI ejecuta las etapas de planificación con respuestas estructuradas y guarda avances; el montaje y la revisión perceptual se ejecutan con herramientas de producción.
 
 La aprobación del estilo ya existe; no pedirla otra vez. Preparar y mostrar resultados concretos, continuar los cambios autorizados. El guion de una nueva pieza necesita revisión del contenido; no convertir cada decisión técnica en una consulta. La aprobación de estilo no aprueba nuevos hechos ni autoriza publicar en redes. Telegram, correo y otros mensajes requieren una instrucción explícita. Publicación mantiene la huella exacta del paquete, cuenta y visibilidad.

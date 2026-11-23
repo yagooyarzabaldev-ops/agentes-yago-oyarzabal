@@ -56,6 +56,11 @@ class EditorialAgents:
             return {'youtube_title': 'Cambiar el sistema', 'youtube_description': 'Un ejemplo',
                     'instagram_caption': 'Un ejemplo', 'hashtags': ['#IA'], 'first_comment': '¿Cómo lo hacés?',
                     'covers': ['El sistema', 'Menos pasos', 'Probar primero'], 'image_prompt': 'Módulos ámbar'}
+        if role == '11-control-calidad':
+            return {'summary': 'Plan contrastado', 'items': ['Render y revisión audiovisual pendientes.'],
+                    'scope': 'plan_only', 'blocking_issues': []}
+        if role == '07-analista':
+            return {'changes': [], 'new_hook': 'Propuesta pendiente de prueba.'}
         return {'summary': 'Brief concreto', 'items': ['Entrega para el siguiente especialista']}
 
 
@@ -89,6 +94,127 @@ class EditorialTests(unittest.TestCase):
         handoff = json.loads((self.store.artifact_dir(result) / 'handoff-produccion.json').read_text(encoding='utf-8'))
         self.assertEqual(handoff['status'], 'plan_ready_render_pending')
         self.assertEqual(handoff['style_sha256'], result['style']['sha256'])
+
+    def test_shared_story_reaches_every_stage_and_links_only_positive_overlaps(self):
+        job = self.store.create('Mostrar un proceso con agentes')
+        job['feedback'] = ['Misma identidad y nombres en toda la pieza.']
+        self.store.save(job)
+        job = self.workflow.draft(job['id'])
+        self.workflow.approve(job['id'], digest(job['script'])[:16])
+        result = self.workflow.produce(job['id'])
+        for role, context in zip(self.agents.calls[3:], self.agents.contexts[3:]):
+            self.assertEqual(context['idea'], job['idea'])
+            self.assertEqual(context['feedback'], job['feedback'])
+            self.assertEqual(context['shared_story']['script_sha256'], digest(job['script']))
+            self.assertEqual(context['management_brief'], result['agents']['00-orquestador'])
+            self.assertNotIn(role, context['previous_outputs'])
+        motion = self.agents.contexts[self.agents.calls.index('13-motion')]['shared_story']
+        self.assertEqual(motion['scenes'][0]['segment_ids'], ['segment-01'])
+        self.assertEqual(motion['scenes'][1]['segment_ids'], ['segment-01', 'segment-02'])
+        self.assertEqual(motion['scenes'][2]['segment_ids'], ['segment-02'])
+        self.assertIn('semantic_review_pending', motion['scene_relation'])
+        self.assertEqual(motion['clock'], 'planned_script_seconds_not_measured_media')
+        exported = json.loads((self.store.artifact_dir(result) / 'continuidad-editorial.json').read_text(encoding='utf-8'))
+        self.assertEqual(exported['untracked_stages'], [])
+        self.assertEqual(exported['coherence_review']['status'], 'no_blockers_reported_in_plan')
+        self.assertEqual(exported['coherence_review']['perceptual_review'], 'pending')
+
+    def test_unchanged_complete_production_resumes_without_false_staleness(self):
+        job = self.workflow.produce(self.approved()['id'])
+        calls = list(self.agents.calls)
+        resumed = self.workflow.produce(job['id'])
+        self.assertEqual(self.agents.calls, calls)
+        self.assertEqual(resumed['stage_receipts'], job['stage_receipts'])
+
+    def test_changed_upstream_or_output_blocks_reuse_before_any_new_call(self):
+        for change in ('feedback', 'voice', 'references', 'copy'):
+            with self.subTest(change=change):
+                job = self.workflow.produce(self.approved()['id'])
+                approval = copy.deepcopy(job['approval'])
+                if change == 'feedback':
+                    job['feedback'].append('Cambiar la identidad de personajes.')
+                else:
+                    role = {'voice': '05-voz', 'references': '12-referencias', 'copy': '06-thumbnail-copy'}[change]
+                    key = 'instagram_caption' if change == 'copy' else 'summary'
+                    job['agents'][role][key] += ' Nueva versión.'
+                self.store.save(job)
+                calls = list(self.agents.calls)
+                with self.assertRaisesRegex(AppError, 'desactualizada'):
+                    self.workflow.produce(job['id'])
+                self.assertEqual(self.agents.calls, calls)
+                self.assertEqual(self.store.get(job['id'])['approval'], approval)
+                self.assertEqual(self.store.get(job['id'])['agents'], job['agents'])
+                self.assertEqual(self.store.get(job['id'])['state'], 'approved')
+                self.assertEqual(self.store.get(job['id'])['coherence_review']['status'], 'stale_inputs')
+                handoff = json.loads((self.store.artifact_dir(job) / 'handoff-produccion.json').read_text(encoding='utf-8'))
+                self.assertEqual(handoff['status'], 'plan_blocked')
+
+    def test_legacy_editorial_without_format_keeps_editorial_context(self):
+        job = self.approved()
+        job.pop('video_format')
+        self.store.save(job)
+        produced = self.workflow.produce(job['id'])
+        self.assertNotIn('03-roulette-master', produced['agents'])
+        self.assertTrue(all(context['video_format'] == 'editorial' for context in self.agents.contexts))
+
+    def test_brand_change_cannot_mix_new_stages_with_cached_identity(self):
+        job = self.approved()
+        self.agents.fail = '10-musica'
+        with self.assertRaises(AppError):
+            self.workflow.produce(job['id'])
+        self.agents.fail = None
+        calls = list(self.agents.calls)
+        changed_brand = {**self.config.brand(), 'tone': 'Otra identidad editorial'}
+        with patch.object(self.config, 'brand', return_value=changed_brand):
+            with self.assertRaisesRegex(AppError, 'desactualizada'):
+                self.workflow.produce(job['id'])
+        self.assertEqual(self.agents.calls, calls)
+        original = self.config.brand()
+        contexts = self.agents.contexts[3:]
+        self.assertTrue(all(context['brand'] == original for context in contexts))
+
+    def test_quality_blocker_preserves_report_and_does_not_close_plan(self):
+        job = self.approved()
+        original = self.agents.run
+        issue = {'scene_id': 'scene-02', 'issue': 'La imagen cambia la identidad del personaje.',
+                 'owner': '04-director-visual', 'impact': 'Rompe la continuidad con la captura.'}
+        def run(role, context, schema):
+            result = original(role, context, schema)
+            if role == '11-control-calidad':
+                result['blocking_issues'] = [issue]
+            return result
+        with patch.object(self.agents, 'run', side_effect=run):
+            with self.assertRaisesRegex(AppError, 'bloqueantes de coherencia'):
+                self.workflow.produce(job['id'])
+        saved = self.store.get(job['id'])
+        self.assertEqual(saved['state'], 'approved')
+        self.assertEqual(saved['approval'], job['approval'])
+        self.assertEqual(saved['coherence_review']['blocking_issues'], [issue])
+        handoff = json.loads((self.store.artifact_dir(saved) / 'handoff-produccion.json').read_text(encoding='utf-8'))
+        self.assertEqual(handoff['status'], 'plan_blocked')
+        calls = list(self.agents.calls)
+        with self.assertRaisesRegex(AppError, 'bloqueantes de coherencia'):
+            self.workflow.produce(job['id'])
+        self.assertEqual(self.agents.calls, calls)
+
+    def test_legacy_results_are_not_retroactively_certified(self):
+        job = self.workflow.produce(self.approved()['id'])
+        job.pop('stage_receipts')
+        job['agents']['11-control-calidad'] = {'summary': 'Plan histórico', 'items': []}
+        self.store.save(job)
+        calls = list(self.agents.calls)
+        resumed = self.workflow.produce(job['id'])
+        self.assertEqual(self.agents.calls, calls)
+        self.assertNotIn('stage_receipts', resumed)
+        self.assertEqual(resumed['coherence_review']['status'], 'legacy_review_pending')
+
+    def test_analyst_receives_story_version_and_pinned_style(self):
+        job = self.workflow.produce(self.approved()['id'])
+        self.workflow.analyze(job['id'], {'retencion_3s': 70, 'retencion_50pct': 30, 'comentarios': 2, 'compartidos': 1})
+        context = self.agents.contexts[-1]
+        self.assertEqual(context['shared_story']['script_sha256'], digest(job['script']))
+        self.assertEqual(context['style'], job['style']['profile'])
+        self.assertIsNone(context['video'])
 
     def test_failed_stage_resumes_without_repeating_completed_agents(self):
         job = self.approved()
@@ -159,8 +285,10 @@ class EditorialTests(unittest.TestCase):
                 return {'status': 'completed', 'output': [{'type': 'message', 'content': [
                     {'type': 'output_text', 'text': '{"summary":"Brief","items":[]}'}]}]}
         http = Http()
-        Agents(Config(ROOT, env={'OPENAI_API_KEY': 'test-placeholder'}), http).run('00-orquestador', {}, BRIEF)
+        Agents(Config(ROOT, env={'OPENAI_API_KEY': 'test-placeholder'}), http).run(
+            '00-orquestador', {'brand': {'tone': 'Marca compartida por esta ejecución'}}, BRIEF)
         data = json.loads(http.data['input'])
+        self.assertEqual(data['brand'], {'tone': 'Marca compartida por esta ejecución'})
         self.assertEqual(data['style']['music']['mode'], 'user_track')
         self.assertEqual(data['style']['music']['source_start_seconds'], 0)
         self.assertFalse(data['style']['music']['loop'])
@@ -170,6 +298,8 @@ class EditorialTests(unittest.TestCase):
         self.assertIn('al menos 10 imágenes de origen distintas', http.data['instructions'])
         self.assertIn('mismo image_id', http.data['instructions'])
         self.assertNotIn('El cierre dice:', http.data['instructions'])
+        self.assertIn('Un solo hilo conductor', http.data['instructions'])
+        self.assertIn('CONTRATO DEL ROL', http.data['instructions'])
 
     def test_bad_plans_are_blocked_before_motion_and_mix(self):
         mutations = {

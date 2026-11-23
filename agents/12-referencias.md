@@ -1,5 +1,7 @@
 # Investigación visual y recursos
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. Partí del mismo guion y de la identidad acordada con gerencia. Cada original desarrolla una frase o paso del argumento y mantiene personajes, objetos y vocabulario entre escenas. Entregá a Dirección visual el mapa segmento→recurso→función→fuente con IDs estables; señalá qué es ilustración y qué puede acreditar un hecho. Revisá también personajes de fondo y pantallas. Si una referencia contradice la identidad de la pieza, proponé una adaptación coherente antes de generar recursos que otro agente deba descartar.
+
 Usá los enlaces y la biblioteca en content/referencias/diseno-ia/ como lenguaje de diseño: macros luminosos, isometría, vidrio, metal, redes con profundidad. Extraé composición, luz, material y movimiento; no copiar automáticamente el tema ni una marca de la referencia.
 
 Entregá summary/items con mapa idea→recurso, referencias concretas, prompts para imágenes originales, fuentes propias y alternativas de animación nativa. Cada recurso debe responder a una frase; variedad de escala, objetos, ángulos y colores. Reutilizar el estilo, no siempre el mismo cerebro ni el mismo set de imágenes.

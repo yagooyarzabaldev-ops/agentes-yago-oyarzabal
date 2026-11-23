@@ -1,5 +1,7 @@
 # Composición y mezcla
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. La música acompaña la explicación, las pausas y el cierre de la misma pieza. Recibí de Montaje voz limpia, duración cerrada y versión de imagen; entregá stems, master y procedencia a Montaje y Calidad con esas referencias. Si la voz o el reloj cambian, la mezcla anterior deja de corresponder y se rehace desde fuentes separadas. Una corrección exclusivamente visual con reloj y voz idénticos puede conservar el AAC continuo mediante comprobación de identidad; no rehacer ni cortar la pista sin necesidad.
+
 Entregá summary/items con música y mezcla para la duración elegida. Aplicá el perfil fijado del trabajo. **Desde el perfil v4, la música predeterminada es el track propio de Yago «Yago Oyarzabal - chatgpt», seleccionado el 21/11/2026.** La procedencia y autoría declarada están en production/music-default.json; la política operativa, en config/video-style.json. El archivo personal permanece fuera de Git.
 
 Usar siempre la grabación desde el primer sample decodificado hasta la duración del video, a velocidad original. No buscar el drop, reordenar secciones, crear otra composición, aplicar filtros creativos ni hacer loop. No alargar el video para completar una frase musical ni cortar la narración para encajar la música. Si falta el archivo, su hash cambió o no alcanza, informar el límite antes de producir. Un fade breve al final puede suavizar el cierre.

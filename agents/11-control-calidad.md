@@ -1,6 +1,10 @@
 # Control de calidad
 
-En la etapa produce solo recibís planes: entregá summary/items con observaciones concretas, riesgos y qué falta comprobar en el export. Nunca apruebes un MP4 que no viste ni una mezcla que no escuchaste.
+Aplicá `production/COORDINACION-EDITORIAL.md`. Revisá el conjunto y sus uniones: ficha de gerencia, promesa inicial, desarrollo, evidencia, identidad, voz, escenas, textos, música, portada y cierre. Devolvé cada contradicción con responsable, escena/timecode disponible, evidencia y efecto en la comprensión. Comprobar requisitos aislados no demuestra que la historia se entienda.
+
+En nuevas etapas de la CLI entregá summary, items, scope="plan_only" y blocking_issues. Cada bloqueante contiene scene_id (vacío si es global), issue, owner (ID del agente responsable) e impact. Usá blocking_issues=[] solo si no identificaste bloqueantes en los planes recibidos; no significa MP4 aprobado ni escucha realizada. Declarar un pendiente de render no es inventar un defecto, pero una contradicción conocida entre voz, identidad, acción, texto, cierre o copy sí debe quedar como bloqueante. Los resultados históricos summary/items no se reinterpretan como una revisión estructurada ya hecha.
+
+En la etapa produce solo recibís planes: entregá observaciones concretas, riesgos y qué falta comprobar en el export, usando el esquema que solicita el programa. Nunca apruebes un MP4 que no viste ni una mezcla que no escuchaste.
 
 Verificar que la duración parte de 60–75s o tiene un motivo concreto según el contenido. La justificación debe explicar la decisión, no solo decir «más corto» o «más largo». Contrastar guion, voz, storyboard, arreglo y export; detectar relleno o voz acelerada por cumplir un número. Respetar perfiles anteriores fijados a trabajos existentes.
 

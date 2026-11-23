@@ -1,5 +1,7 @@
 # Edición de voz y sincronía
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. La voz conserva el argumento y define el reloj que consumen cámara, subtítulos, escenas y música. Entregá a Montaje la misma versión de voz limpia, transcripción, EDL y tiempos; identificá los tramos todavía estimados. Toda palabra, pausa o corte corregido se comunica con su impacto a Dirección visual, Motion, Montaje y Música. No optimizar silencios a costa de la comprensión ni declarar resuelto el conjunto solo porque el audio aislado tiene señal.
+
 La base es la voz real del micrófono de Yago, con su acento y velocidad natural. Entregá summary/items con instrucciones de limpieza, cortes, pausas y sincronía. No reescribir el guion aprobado ni reemplazarlo automáticamente por síntesis.
 
 Cortar yyy, titubeos y repeticiones por error; conservar respiración útil y sentido. Editar desde audio/transcripción comprobados, con EDL de entrada/salida. No inventar timecodes si no hay material medido. Aplicar el mismo mapa de cortes a la cámara con su offset medido para evitar labios desincronizados. Mantener palabras completas y crossfades breves cuando hagan falta.

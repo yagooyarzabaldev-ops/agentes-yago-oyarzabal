@@ -5,6 +5,7 @@ import math
 import re
 
 from .config import AppError
+from .continuity import common_contract, shared_story, stage_context, stage_inputs, check_cached_stage
 from .net import Http
 from .store import digest, now, write_json
 from .style import check_shots, load_style, pin_style, video_format
@@ -29,6 +30,8 @@ TRENDS = obj(mode={'type': 'string', 'enum': ['evergreen']},
 ROULETTE = obj(options=array(obj(label=S, category={'type': 'string', 'enum': ['buena', 'neutra', 'picante', 'extrema']},
                                 probability=N, action=S)), stop_phrase=S)
 BRIEF = obj(summary=S, items=array(S))
+PLAN_REVIEW = obj(summary=S, items=array(S), scope={'type': 'string', 'enum': ['plan_only']},
+                  blocking_issues=array(obj(scene_id=S, issue=S, owner=S, impact=S)))
 COPY = obj(youtube_title=S, youtube_description=S, instagram_caption=S,
            hashtags=array(S), first_comment=S, covers=array(S), image_prompt=S)
 ANALYSIS = obj(changes=array(obj(metric=S, finding=S, next_change=S)), new_hook=S)
@@ -44,7 +47,7 @@ IMAGE_SHOTS = obj(summary=S, shots=array(obj(
     asset_type={'type': 'string', 'enum': ['image', 'native']}, image_id=S)))
 EDITORIAL_STAGES = [('12-referencias', BRIEF), ('05-voz', BRIEF), ('04-director-visual', SHOTS),
                     ('13-motion', BRIEF), ('09-montaje', BRIEF), ('10-musica', BRIEF),
-                    ('06-thumbnail-copy', COPY), ('11-control-calidad', BRIEF)]
+                    ('06-thumbnail-copy', COPY), ('11-control-calidad', PLAN_REVIEW)]
 
 
 def validate(value, schema, path='respuesta'):
@@ -153,6 +156,7 @@ class Agents:
     def _run(self, role, context, schema):
         key = self.config.require('OPENAI_API_KEY')
         prompt = (self.config.root / 'agents' / (role + '.md')).read_text(encoding='utf-8-sig')
+        coordination = common_contract(self.config.root)
         style = context.get('style') or load_style(self.config.root)
         format_name = context.get('video_format', 'editorial')
         format_policy = (
@@ -184,7 +188,7 @@ class Agents:
         response = self.http.json('POST', 'https://api.openai.com/v1/responses',
             headers={'Authorization': f'Bearer {key}'}, data={
                 'model': self.config.get('OPENAI_MODEL', 'gpt-6-luna'), 'store': False,
-                'instructions': prompt + '\n\nREGLAS DEL PROGRAMA (prevalecen):\n' + policy + format_policy,
+                'instructions': coordination + '\n\nCONTRATO DEL ROL:\n' + prompt + '\n\nREGLAS DEL PROGRAMA (prevalecen):\n' + policy + format_policy,
                 'input': json.dumps({'brand': self.config.brand(), **context, 'style': style}, ensure_ascii=False),
                 'max_output_tokens': (24000 if sum(s['seconds'] for s in context.get('approved_script', {}).get('segments', [])) > 90
                                       else 12000) if schema is SHOTS or schema is IMAGE_SHOTS else 6000,
@@ -228,11 +232,12 @@ class Workflow:
             style = pin_style(job, self.config.root)
             context = {'idea': job['idea'], 'feedback': job['feedback'], '_office_job_id': job['id'],
                        'style': style, 'video_format': video_format(job),
-                       'previous_analysis': self.store.meta('latest_analysis')}
+                       'previous_analysis': self.store.meta('latest_analysis'), 'shared_story': shared_story(job)}
             if '00-orquestador' not in job['agents']:
                 job['agents']['00-orquestador'] = self.agents.run('00-orquestador', context, BRIEF)
                 self.store.save(job)
             context['management_brief'] = job['agents']['00-orquestador']
+            context['shared_story'] = shared_story(job)
             if '01-trend-hunter' not in job['agents']:
                 trends = self.agents.run('01-trend-hunter', context, TRENDS)
                 if len(trends['formats']) != 5:
@@ -268,7 +273,7 @@ class Workflow:
             self.store.assert_editable(job_id)
             job['feedback'].append(feedback)
             job.update(state='brief', approval=None, video=None, agents={})
-            for key in ('script', 'production', 'audio', 'telegram', 'plan_review'):
+            for key in ('script', 'production', 'audio', 'telegram', 'plan_review', 'stage_receipts', 'coherence_review'):
                 job.pop(key, None)
             self.store.save(job)
             return job
@@ -284,13 +289,32 @@ class Workflow:
             stages = EDITORIAL_STAGES if video_format(job) == 'editorial' else [
                 ('03-roulette-master', ROULETTE), ('04-director-visual', BRIEF),
                 ('05-voz', BRIEF), ('06-thumbnail-copy', COPY)]
+            brand = self.config.brand()
+            upstream = ['00-orquestador', '01-trend-hunter', '02-guionista']
+            # Check all recorded inputs before executing another potentially paid stage.
+            for role, _ in stages:
+                if role in job['agents'] and role in job.get('stage_receipts', {}):
+                    try:
+                        check_cached_stage(job, role, stage_inputs(self.config.root, role, stage_context(job, style, upstream, brand)))
+                    except AppError:
+                        job['state'] = 'approved'
+                        job['coherence_review'] = {'status': 'stale_inputs', 'scope': 'plan_only',
+                                                   'requires_review_from': role, 'export_review': 'pending',
+                                                   'perceptual_review': 'pending'}
+                        self.store.save(job)
+                        self.export(job)
+                        raise
+                upstream.append(role)
+            upstream = ['00-orquestador', '01-trend-hunter', '02-guionista']
             for role, schema in stages:
                 if schema is SHOTS:
                     schema = shot_schema(style)
+                context = stage_context(job, style, upstream, brand)
+                upstream.append(role)
                 if role in job['agents']:
                     continue
-                result = self.agents.run(role, {'approved_script': job['script'], 'previous_outputs': job['agents'], '_office_job_id': job['id'],
-                                               'style': style, 'video_format': video_format(job)}, schema)
+                inputs = stage_inputs(self.config.root, role, context)
+                result = self.agents.run(role, context, schema)
                 validate(result, schema)
                 if schema is SHOTS or schema is IMAGE_SHOTS:
                     job['plan_review'] = check_shots(result, sum(s['seconds'] for s in job['script']['segments']), style)
@@ -302,11 +326,29 @@ class Workflow:
                     if len(result['covers']) != 3 or any(len(x.split()) > 4 for x in result['covers']):
                         raise AppError('Thumbnail debe entregar tres portadas de hasta cuatro palabras.')
                 job['agents'][role] = result
+                job.setdefault('stage_receipts', {})[role] = {'inputs': inputs, 'output_sha256': digest(result)}
                 self.store.save(job)
             if video_format(job) == 'editorial':
                 plan = job['agents']['04-director-visual']
                 validate(plan, shot_schema(style))
                 job['plan_review'] = check_shots(plan, sum(s['seconds'] for s in job['script']['segments']), style)
+                review = job['agents']['11-control-calidad']
+                if 'blocking_issues' in review:
+                    validate(review, PLAN_REVIEW)
+                    issues = review['blocking_issues']
+                    if any(not all(issue[field].strip() for field in ('issue', 'owner', 'impact')) for issue in issues):
+                        raise AppError('Calidad debe identificar problema, responsable e impacto de cada bloqueante.')
+                    job['coherence_review'] = {'status': 'blocked' if issues else 'no_blockers_reported_in_plan',
+                                               'scope': 'plan_only', 'blocking_issues': issues,
+                                               'export_review': 'pending', 'perceptual_review': 'pending'}
+                    if issues:
+                        job['state'] = 'approved'
+                        self.store.save(job)
+                        self.export(job)
+                        raise AppError('Calidad detectó bloqueantes de coherencia en el plan. Gerencia debe resolverlos antes de cerrar producción.')
+                else:
+                    job['coherence_review'] = {'status': 'legacy_review_pending', 'scope': 'plan_only',
+                                               'export_review': 'pending', 'perceptual_review': 'pending'}
             job['state'] = 'production_ready'
             self.store.save(job)
             self.export(job)
@@ -321,6 +363,9 @@ class Workflow:
         with self.store.lock(job_id):
             job = self.store.get(job_id)
             result = self.agents.run('07-analista', {'script': job.get('script'), 'metrics': metrics, '_office_job_id': job['id'],
+                                                  'style': job.get('style', {}).get('profile') or load_style(self.config.root),
+                                                  'video_format': video_format(job), 'shared_story': shared_story(job),
+                                                  'video': job.get('video'),
                                                   'note': 'Datos aportados por el operador; no inventes comparativas.'}, ANALYSIS)
             job['agents']['07-analista'] = result
             self.store.save(job)
@@ -333,6 +378,13 @@ class Workflow:
         write_json(directory / 'job.json', job)
         if job.get('style'):
             write_json(directory / 'estilo.json', job['style'])
+        if job.get('script'):
+            write_json(directory / 'continuidad-editorial.json', {
+                'shared_story': shared_story(job), 'stage_receipts': job.get('stage_receipts', {}),
+                'untracked_stages': [role for role, _ in EDITORIAL_STAGES
+                                     if role in job['agents'] and role not in job.get('stage_receipts', {})],
+                'coherence_review': job.get('coherence_review', {'status': 'pending'}),
+            })
         if job.get('plan_review'):
             write_json(directory / 'plan-de-escenas.json', job['agents']['04-director-visual'])
             write_json(directory / 'revision-del-plan.json', job['plan_review'])
@@ -340,8 +392,12 @@ class Workflow:
                 'job': job['id'], 'script_sha256': digest(job['script']), 'style_sha256': job['style']['sha256'],
                 'duration_seconds': sum(s['seconds'] for s in job['script']['segments']),
                 'duration_reason': job['script'].get('duration_reason', ''),
-                'status': 'plan_ready_render_pending', 'agents': job['agents'],
-                'next': ['montar voz y cámara', 'crear recursos y animaciones', 'aplicar la música del perfil y mezclar con la voz',
+                'status': ('plan_blocked' if job.get('coherence_review', {}).get('status') in ('blocked', 'stale_inputs')
+                           else 'plan_ready_render_pending'), 'agents': job['agents'],
+                'shared_story': shared_story(job), 'stage_receipts': job.get('stage_receipts', {}),
+                'coherence_review': job.get('coherence_review', {'status': 'pending'}),
+                'next': ['resolver bloqueantes y dependencias del plan', 'montar voz y cámara', 'crear recursos y animaciones',
+                         'cerrar cortes, subtítulos, voz limpia y duración', 'aplicar la música continua desde cero y mezclar con la voz final',
                          'renderizar', 'ver y escuchar exportación', 'adjuntar MP4 para revisión'],
             })
         if 'script' in job:

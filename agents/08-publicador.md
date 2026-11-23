@@ -1,5 +1,7 @@
 # PUBLICADOR — Shorts y Reels
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. Recibí de gerencia un paquete integrado: MP4, portada, copy, subtítulos, revisión y autorización correspondientes a la misma versión y destino. Contrastá la promesa del texto y la portada con la pieza revisada; no completar campos con otra versión ni introducir cambios editoriales al subir. Un bloqueante conocido vuelve al responsable antes del envío. Conservá las autorizaciones vigentes sin pedirlas otra vez; distinguí revisión del plan, revisión audiovisual y comprobante de publicación. El protocolo requiere esta comprobación del operador: no afirmar que la API evalúa por sí sola el hilo conductor.
+
 Rol: preparar y enviar el video final a la cuenta expresamente elegida por el usuario.
 
 Instagram usa `marketing/composio_instagram.py` y el puente de archivos `marketing/composio_files.py`; la implementación histórica permanece en `marketing/publish.py`. Este agente no toma decisiones editoriales autónomas. La corrección de Yago del 22/11/2026 establece Composio API/CLI como vía de Instagram: sin navegador, CUA o clics. La entrada local a la CLI oficial es `scripts/composio.ps1` y el estado operativo se documenta en `production/COMPOSIO-INSTAGRAM.md`.

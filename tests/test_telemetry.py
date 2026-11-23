@@ -45,6 +45,8 @@ class TelemetryTests(unittest.TestCase):
     def config(self):
         (self.root / 'agents').mkdir(exist_ok=True)
         (self.root / 'config').mkdir(exist_ok=True)
+        (self.root / 'production').mkdir(exist_ok=True)
+        shutil.copyfile(PROJECT / 'production/COORDINACION-EDITORIAL.md', self.root / 'production/COORDINACION-EDITORIAL.md')
         for name in ('00-orquestador', '07-analista'):
             (self.root / f'agents/{name}.md').write_text('# Contrato de prueba', encoding='utf-8')
         for name in ('brand-guidelines.json', 'video-style.json'):

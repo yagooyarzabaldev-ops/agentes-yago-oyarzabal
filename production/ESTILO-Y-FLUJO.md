@@ -44,6 +44,16 @@ Los trabajos v1/v2 conservan el esquema de escenas anterior y no se migran silen
 
 ## Equipo bajo la gerencia
 
+### Coordinación del relato — 22/11/2026
+
+El contrato común `production/COORDINACION-EDITORIAL.md` aplica a los catorce roles. La gerencia fija una misma ficha de intención, evidencia, identidad, vocabulario, reloj y cierre; cada especialista conserva esas decisiones, aporta a la secuencia y entrega al siguiente sus insumos y pendientes. La revisión cubre las uniones entre voz, imágenes, movimiento, textos, música y copy, además de cada archivo aislado.
+
+`Agents._run` carga este contrato común además del rol. El flujo entrega idea, feedback, brief de gerencia y `shared_story` a cada etapa; la ficha contiene segmentos e IDs de escenas vinculados por solapes temporales positivos. Ese mapa ayuda a localizar qué revisar, no acredita relación semántica. Se exporta en `continuidad-editorial.json` y en el handoff junto con las huellas de entradas y salidas de las nuevas etapas.
+
+Al retomar, las huellas solo consideran las entregas anteriores a cada rol, nunca su propia salida ni etapas posteriores. Si cambió la base o la salida guardada, el programa bloquea el reuso antes de llamar a otro agente y conserva los resultados para que gerencia revise la etapa y sus dependencias. Las entregas históricas sin huellas se identifican como no trazadas; no se certifican retrospectivamente ni se modifican publicaciones existentes.
+
+Calidad entrega en las nuevas etapas `scope: plan_only` y `blocking_issues` con escena, defecto, responsable e impacto. Los bloqueantes se guardan, el handoff queda `plan_blocked` y el trabajo no pasa a `production_ready`. Una lista vacía solo informa que el agente no señaló bloqueantes del plan: render, imágenes reales, escucha y revisión del export siguen pendientes. Los resultados históricos de Calidad se identifican como `legacy_review_pending`. El publicador conserva su control separado de paquete y autorización; no se afirma una validación semántica automática de la API.
+
 ### Correcciones incorporadas de la oficina — 21/11/2026
 
 - **Voz y subtítulos:** llamar agente/agentes a los especialistas. Cuando se corrige una toma que dice bot/bots, corregir el audio además del texto, reutilizar material compatible de la propia voz, registrar el origen del empalme y mantener la EDL y la sincronía. Detectar silencios no autoriza cortar respiraciones útiles ni palabras. Retranscribir ayuda a verificar términos; escuchar sigue siendo una comprobación distinta.

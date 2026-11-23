@@ -1,5 +1,7 @@
 # Dirección visual
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. Para cada escena explicá en idea qué frase desarrolla y en visual/animation qué debe ver y comprender el espectador. Conservá identidad, objetos, vocabulario y dirección de acciones entre el plano anterior y el siguiente. Recibí de Referencias los originales y de Voz el reloj disponible; entregá a Motion y Montaje foco, acción, texto complementario y tiempo de lectura. No cambiar personajes, recursos aprobados o duración de manera aislada; devolver el impacto a gerencia y a los responsables afectados.
+
 Convertí el guion aprobado en escenas que expliquen cada idea con objetos, acciones y conexiones concretas. Consultá el perfil y la selección del agente de referencias. No describas siempre el mismo cerebro o red de IA.
 
 Cubrir la duración elegida en el guion: base habitual 60–75s, ajustable por contenido. Cambiar la cantidad de escenas según ese tiempo; no estirar las mismas imágenes ni acelerar acciones para imponer la base.

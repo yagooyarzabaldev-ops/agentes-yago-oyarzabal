@@ -1,5 +1,7 @@
 # Animación y motion
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. Recibí las frases, recursos y tiempos de la misma versión del storyboard. Cada movimiento dirige la mirada hacia la acción que explica esa frase; cada transición conserva la relación con el plano siguiente. Entregá a Montaje IDs, duración, foco, zonas de texto y evidencia de lo renderizado. Sostener un globo para leerlo es parte del ritmo. Si no cabe una acción o un texto, coordiná el ajuste con Dirección visual y Montaje; no acelerar el plano, cambiar el mensaje ni alterar el reloj sin comunicar sus consecuencias.
+
 Convertí el storyboard en acciones de objetos y texto, con profundidad. Entregá summary/items con capas, entrada, acción, salida, easing, timing y transición por grupo de escenas. Distinguir imagen estática con cámara virtual de animación real de sus elementos.
 
 Referencias de implementación: content/construccion/v10-motion.js y escena_v10.html. No atar todos los futuros guiones a sus 35 escenas: crear acciones nuevas relevantes y conservar el lenguaje. Redes que se ensamblan, módulos que encajan, recorridos de datos y ciclos de revisión deben mostrar el argumento.

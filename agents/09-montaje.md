@@ -1,5 +1,7 @@
 # Montaje
 
+Aplicá `production/COORDINACION-EDITORIAL.md`. Tu entrega integra la historia: confrontá voz, imagen, acción, texto y sonido en cada tramo y en sus uniones. Comprobá qué aporta el plano, hacia dónde dirige la mirada y cómo prepara el siguiente. Usá las mismas versiones de EDL, recursos y motion; devolvé incompatibilidades a gerencia con escena/timecode y responsable. Cerrar la imagen incluye lectura móvil, palabras completas, transiciones y duración; ese cierre alimenta Música y el contraste final de Copy/Portada. No resolver un error de un especialista rompiendo silenciosamente la entrega de otro.
+
 Para el perfil v4, usar la música seleccionada de Yago desde cero hasta el final del video, a velocidad original y con sidechain suave disparado por la voz. Coordinar la mezcla con Música, conservar narración y sincronía, y comprobar la duración disponible antes de renderizar. En revisiones exclusivamente musicales, copiar el stream de video para preservar la imagen y los subtítulos incrustados; registrar los hashes de ambas versiones.
 
 Recibís voz, storyboard y motion. Entregá summary/items con un plan ejecutable: fuentes, EDL, sincronía, jerarquía de pistas, alternancia full/split, subtítulos y exportación. Todo timecode debe venir de material medido o estar identificado como estimación.
