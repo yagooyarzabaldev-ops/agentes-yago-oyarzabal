@@ -13,7 +13,7 @@ from unittest.mock import patch
 from marketing.config import AppError
 from marketing.portal_worker import (MUSIC_PATH, SOURCE_FILES, ProductionIssue, Worker, clean_environment, codex_command,
                                      execution_blocker, prepare_workspace, read_status, record_environment_blocker,
-                                     requested_duration, resume, safe_target, start, validate_output)
+                                     production_policy, requested_duration, resume, safe_target, start, validate_output)
 from marketing.store import file_digest, write_json
 
 
@@ -41,12 +41,14 @@ class PortalWorkerTests(unittest.TestCase):
             path = root / 'images' / f'{number}.png'
             path.write_bytes(bytes([number]) * 64)
             images.append({'path': f'images/{number}.png', 'sha256': file_digest(path)})
-        write_json(root / 'brief.json', {'input_fingerprint': 'fingerprint'})
+        write_json(root / 'brief.json', {'input_fingerprint': 'fingerprint', 'files': [{'path':'voice.wav'}]})
         write_json(root / 'result.json', {'status': 'ready', 'summary': 'Fixture'})
         qa = {'status': 'ready', 'summary': 'Fixture', 'video_sha256': file_digest(root / 'output/reel.mp4'),
               'input_fingerprint': 'fingerprint', 'blocking_issues': [], 'images': images,
               'music_source_sha256': file_digest(music), 'music_start_seconds': 0, 'music_looped': False,
               'clean_voice_path': 'voice.wav', 'picture_without_music_path': 'picture.mp4',
+              'voice_mode': 'source', 'ducking_applied': True,
+              'visual_mode': 'recreation', 'recreation_label': 'Recreación visual', 'recreation_label_evidence': 'images/0.png',
               'checks': [{'name': 'fixture check', 'evidence': 'fixture evidence'}],
               'perceptual_review': {'visual': 'pending', 'listening': 'pending', 'limits': 'fixture, no perceptual review'}}
         write_json(root / 'output/QA.json', qa)
@@ -135,6 +137,75 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertEqual(verification['perceptual_review']['listening'], 'pending')
         self.assertEqual(paths['reel.mp4'], root / 'output/reel.mp4')
 
+    def test_request_without_voice_material_can_be_visual_text_and_music(self):
+        job={'brief':'Quiero que muestres en 15 segundos cómo trabajan los agentes según el pedido del cliente',
+             'requestedScript':'Que explique cómo funcionan los agentes y crear el reel'}
+        policy=production_policy(job,[])
+        self.assertEqual(policy['mode'],'visual_text_music')
+        self.assertFalse(policy['real_capture_required'])
+        root,qa,runner=self.valid_output()
+        brief=json.loads((root/'brief.json').read_text())
+        brief.update(job,files=[],production_policy=policy)
+        write_json(root/'brief.json',brief)
+        (root/'voice.wav').unlink()
+        qa.update(voice_mode='none',ducking_applied=False,clean_voice_path=None)
+        write_json(root/'output/QA.json',qa)
+        self.assertTrue(validate_output(root,runner)[1]['decode_complete'])
+
+    def test_explicit_voice_cannot_be_waived_by_qa_or_a_fake_policy(self):
+        root,qa,runner=self.valid_output()
+        for requested in ('Quiero narración explicando el proceso','Reel con voz en off','Quiero que hable un narrador'):
+            with self.subTest(requested=requested):
+                brief={'brief':requested,'input_fingerprint':'fingerprint','files':[],
+                       'production_policy':{'mode':'visual_text_music','voice_mode':'none'}}
+                write_json(root/'brief.json',brief)
+                qa.update(voice_mode='none',ducking_applied=False,clean_voice_path=None)
+                write_json(root/'output/QA.json',qa)
+                with self.assertRaisesRegex(AppError,'omitir una voz'):
+                    validate_output(root,runner)
+
+    def test_voice_inputs_are_preserved_and_explicit_absence_is_not_narration(self):
+        for suffix in ('wav','mp3','mp4','mov','webm'):
+            self.assertEqual(production_policy({'brief':'Mostrá los agentes'},[{'path':'material/source.'+suffix}])['mode'],'preserve_source_voice')
+        for brief in ('Sin voz, con textos y música','No quiero narración','No hace falta voz en off'):
+            self.assertEqual(production_policy({'brief':brief},[])['mode'],'visual_text_music')
+        self.assertEqual(production_policy({'brief':'Mostrá los agentes de voz y el reconocimiento de voz con imágenes'},[])['mode'],'visual_text_music')
+        self.assertEqual(production_policy({'brief':'Sin voz robótica, quiero narración natural'},[])['mode'],'needs_voice_material')
+
+    def test_no_voice_rejects_dummy_voice_and_fictitious_ducking(self):
+        root,qa,runner=self.valid_output()
+        write_json(root/'brief.json',{'input_fingerprint':'fingerprint','files':[],'brief':'Solo imágenes y textos'})
+        qa.update(voice_mode='none',ducking_applied=False)
+        write_json(root/'output/QA.json',qa)
+        with self.assertRaisesRegex(AppError,'pista muda'):
+            validate_output(root,runner)
+        qa.update(clean_voice_path=None,ducking_applied=True)
+        write_json(root/'output/QA.json',qa)
+        with self.assertRaisesRegex(AppError,'sidechain'):
+            validate_output(root,runner)
+
+    def test_real_capture_only_when_requested_and_recreation_requires_label_evidence(self):
+        self.assertFalse(production_policy({'brief':'Ilustrá cómo trabajan los agentes'},[])['real_capture_required'])
+        self.assertFalse(production_policy({'brief':'Sin captura, solo recreación visual'},[])['real_capture_required'])
+        root,qa,runner=self.valid_output()
+        brief=json.loads((root/'brief.json').read_text())
+        for prompt in ('Quiero una captura de pantalla de los agentes','Usá evidencia real de la ejecución','Grabación de la oficina trabajando'):
+            with self.subTest(prompt=prompt):
+                brief['brief']=prompt
+                write_json(root/'brief.json',brief)
+                with self.assertRaisesRegex(AppError,'captura real'):
+                    validate_output(root,runner)
+        brief['brief']='Ilustración del proceso'
+        write_json(root/'brief.json',brief)
+        qa['recreation_label']='Actividad real'
+        write_json(root/'output/QA.json',qa)
+        with self.assertRaisesRegex(AppError,'rótulo explícito'):
+            validate_output(root,runner)
+        qa.update(recreation_label='Recreación visual',recreation_label_evidence='missing.png')
+        write_json(root/'output/QA.json',qa)
+        with self.assertRaisesRegex(AppError,'fotograma'):
+            validate_output(root,runner)
+
     def test_changed_reel_is_rejected_before_probe(self):
         root, _, runner = self.valid_output()
         (root / 'output/reel.mp4').write_bytes(b'changed')
@@ -200,6 +271,8 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertTrue(result['input_fingerprint'])
         self.assertEqual(result['requestedScript'],'Guion manual vigente del cliente.')
         self.assertEqual(result['requested_duration_seconds'],15)
+        self.assertEqual(result['production_policy']['mode'],'preserve_source_voice')
+        self.assertTrue((workspace/'config/portal-policy.json').is_file())
         self.assertEqual(result['reference_images'][0]['role'], 'reference_only')
         self.assertEqual((workspace / 'references/pin.jpg').read_bytes(), b'reference-only-image')
         with self.assertRaisesRegex(AppError, 'Ya existe'):

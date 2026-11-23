@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "scope": "Pedidos del portal de reels",
+  "precedence": "Esta política específica del portal prevalece sobre los requisitos personales de voz, cámara y captura real de los contratos copiados. Las instrucciones explícitas del cliente se conservan.",
+  "without_voice_material": {
+    "when_voice_not_requested": "visual_text_music",
+    "when_voice_requested": "needs_voice_material",
+    "voice_mode": "none",
+    "clean_voice_required": false,
+    "ducking_applied": false,
+    "notes": "No crear una pista de voz silenciosa ni una falsa transcripción. El guion y los subtítulos describen los textos visuales del reel."
+  },
+  "with_audio_or_video": {
+    "mode": "preserve_source_voice",
+    "voice_mode": "source",
+    "clean_voice_required": true,
+    "notes": "Conservar voz, acento y sentido de la persona. No reemplazar la voz por la de Yago ni clonar otra voz."
+  },
+  "visuals": {
+    "default": "labeled_recreation",
+    "real_capture_required_only_when_explicitly_requested": true,
+    "recreation_label": "Recreación visual",
+    "notes": "Una ilustración puede explicar cómo trabajan los agentes. No presentarla como captura, ejecución observada o evidencia real. Mostrar la etiqueta en el export y conservar un fotograma de comprobación.",
+    "minimum_distinct_images": 10
+  },
+  "music": {
+    "from_second": 0,
+    "speed": 1,
+    "loop": false,
+    "add_after_picture_lock": true,
+    "sidechain": "Solo cuando existe una voz real que lo gobierna. Sin voz: pista continua, sin sidechain ficticio."
+  }
+}
