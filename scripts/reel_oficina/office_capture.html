@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="es-AR"><head><meta charset="utf-8"><meta name="viewport" content="width=1080,initial-scale=1">
+<title>Captura local de la oficina</title>
+<script type="importmap">{"imports":{"three":"/sites/oficina-agentes/dist/vendor/three.module.min.js"}}</script>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:1080px;height:1920px;overflow:hidden;font-family:"Segoe UI",sans-serif;color:#fff6ed;background:#11151c}
+body{background:radial-gradient(ellipse at 70% 45%,#34313f 0%,#171d26 43%,#10141c 75%)}
+#office-scene{position:absolute;left:0;top:300px;width:1080px;height:1100px;overflow:hidden}
+#office-scene canvas{display:block}#agent-labels,.scene-help,#labels-toggle{display:none}
+#bottom{position:absolute;inset:1250px 0 0;background:linear-gradient(transparent,#10141ce8 30%,#10141c);pointer-events:none}
+#brand{position:absolute;top:155px;left:88px;color:#e5d6f2;letter-spacing:3px;font-size:24px;font-weight:600}
+#card{position:absolute;top:220px;left:88px;width:880px;border:2px solid var(--accent,#c99bff);border-radius:28px;padding:24px 30px;background:linear-gradient(120deg,#202832f7,#151b24f5);box-shadow:0 20px 55px #0005;transform-origin:12% 100%;z-index:3}
+#heading{display:flex;justify-content:space-between;align-items:center;gap:15px}#name{font-size:45px;line-height:1.1;font-weight:750;letter-spacing:-1px;margin:0}#state{font-size:23px;line-height:1.3;color:var(--accent);text-align:right;max-width:260px}
+#task{font-size:35px;line-height:1.25;margin:18px 0 14px;color:#f5eee8;overflow-wrap:anywhere;max-height:176px;overflow:hidden}
+#skill{font-size:28px;line-height:1.25;color:#dacdf0;margin:0;overflow-wrap:anywhere}
+#focus{display:none;font-size:26px;line-height:1.25;color:#ffb35e;margin:13px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#leader{position:absolute;inset:0;z-index:2;pointer-events:none}#leader path{fill:none;stroke:var(--accent,#c99bff);stroke-width:3;stroke-linecap:round}#leader circle{fill:#151b24;stroke:var(--accent,#c99bff);stroke-width:4}
+#error{position:absolute;inset:500px 90px auto;font-size:42px;line-height:1.5;color:#ffb6ad;display:none;z-index:10;background:#11151c;padding:40px}
+</style></head><body>
+<div id="brand">CAPTURA DE LA OFICINA</div>
+<div id="office-scene"><div id="agent-labels"></div><div class="scene-help"></div></div><button id="labels-toggle"></button>
+<div id="bottom"></div>
+<svg id="leader" width="1080" height="1920"><path/><circle r="10"/></svg>
+<article id="card"><div id="heading"><h1 id="name"></h1><span id="state"></span></div><p id="focus"></p><p id="task"></p><p id="skill"></p></article>
+<div id="error" role="alert"></div>
+<script type="module">
+import {createOffice} from '/sites/oficina-agentes/dist/office-scene.js';
+const el=id=>document.getElementById(id),clamp=v=>Math.max(0,Math.min(1,v)),smooth=v=>v*v*(3-2*v),lerp=(a,b,t)=>a+(b-a)*t;
+const colors={active:'#91e2c0',idle:'#aaaabc',completed:'#aebbd0',stale:'#f0ca8a',error:'#ff937e'};
+const names={active:'Trabajando',idle:'En espera',completed:'Finalizado',stale:'Sin señal reciente',error:'Error registrado'};
+let office,state,selected=null,shot=null,lastSignal=0,connected=false,lastTime=0,eventSource,watchdog;
+const history=[];
+function fail(message){connected=false;el('error').textContent=message;el('error').style.display='block';if(state){state={...state,agents:state.agents.map(a=>a.live_status==='active'?{...a,live_status:'stale',live_runs:[]}:a)};office?.updateAgents(state.agents);updateCard();}}
+function check(data){if(data?.schema_version!==1||!Array.isArray(data.agents)||!['local','remote'].includes(data.source?.mode)||data.source?.remote_connected===false)throw Error('La captura necesita la oficina conectada a actividad real.');return data;}
+function accept(data){state=check(data);lastSignal=Date.now();connected=true;el('error').style.display='none';if(!office){office=createOffice(el('office-scene'),state.agents,id=>{selected=id;updateCard();});office.setCaptureQuality({pixelRatio:1,staticShadows:true});}else office.updateAgents(state.agents);office.setManualFrames(true);updateCard();history.push({received_at:new Date().toISOString(),generated_at:state.generated_at,agents:state.agents.map(a=>({id:a.id,live_status:a.live_status,current_task:a.current_task,current_skill:a.current_skill,skill_evidence:a.skill_evidence,live_runs:a.live_runs}))});if(history.length>1000)history.shift();}
+function text(value){return typeof value==='string'?value:value?.title||value?.name||'';}
+function updateCard(){
+ if(!state)return;
+ const a=state.agents.find(a=>a.id===selected),status=a?.live_status||'idle';
+ document.body.style.setProperty('--accent',a?colors[status]||colors.idle:'#c99bff');
+ if(!a){el('name').textContent='Agentes de marketing';el('state').textContent='Oficina 3D';el('task').textContent='Cada agente, su tarea y sus herramientas.';el('skill').textContent='Infinite Process';el('leader').style.display='none';return;}
+ el('name').textContent=a.short_name;el('state').textContent=names[status]||'Sin actividad';
+ // Editorial summaries of the two observed idle roles; never present these as a running task.
+ const shortRoles={'12-referencias':'Investiga y registra fuentes.','01-trend-hunter':'Investiga ideas y hechos.'};
+ const task=status==='idle'?`Función: ${shortRoles[a.id]||a.role||'Listo para recibir trabajo.'}`:text(a.current_task)||'Sin tarea registrada.';
+ el('task').textContent=task.length>150?task.slice(0,147).trimEnd()+'…':task;
+ const skill=text(a.current_skill),prefix=a.skill_evidence==='instructions_read_in_turn'?'Skill consultada':a.skill_evidence==='declared_by_operator'?'Skill declarada':'Herramienta observada';
+ el('skill').textContent=skill?`${prefix}: ${skill}`:'Contrato propio del agente';
+ el('leader').style.display='block';office.select(a.id);
+}
+function readCamera(value,defaults){return {...defaults,...value,target:[...(value?.target||defaults.target)]};}
+function configure(spec={}){
+ if(!office||!connected)throw Error('La oficina no está conectada');
+ const duration=Number(spec.duration??3);if(!Number.isFinite(duration)||duration<=0)throw Error('La duración debe ser positiva');
+ selected=spec.agentId??null;if(selected&&!state.agents.some(a=>a.id===selected))throw Error('Agente desconocido');
+ const focus=[spec.focusTitle??'',spec.focusDetail??''];if(focus.some(v=>typeof v!=='string')||focus.join(' ').length>100)throw Error('Keep focusTitle/focusDetail short');
+ el('focus').textContent=focus.filter(Boolean).join(' · ');el('focus').style.display=el('focus').textContent?'block':'none';
+ office.select(selected);updateCard();
+ const target=selected?office.anchor(selected).world:[0,.35,0];
+ const defaults={target,azimuth:35,elevation:38,zoom:selected?2.6:1.08};
+ shot={agentId:selected,duration,from:readCamera(spec.from,defaults),to:readCamera(spec.to,{...defaults,azimuth:defaults.azimuth+12,zoom:selected?3.55:1.36}),arrival:Number(spec.arrival??.62),holdDrift:Number(spec.holdDrift??1.4),focusTitle:focus[0],focusDetail:focus[1]};
+ if(shot.arrival<=0||shot.arrival>1||!Number.isFinite(shot.holdDrift))throw Error('Movimiento inválido');
+ return seek(0);
+}
+function seek(time){
+ if(!shot||!office||!connected||Date.now()-lastSignal>6500)throw Error('Captura detenida: falta señal viva');
+ if(!Number.isFinite(time)||time<0)throw Error('Tiempo inválido');lastTime=time;
+ const p=clamp(time/shot.duration),u=smooth(clamp(p/shot.arrival));
+ const camera={target:shot.from.target.map((v,i)=>lerp(v,shot.to.target[i],u)),azimuth:lerp(shot.from.azimuth,shot.to.azimuth,u)+shot.holdDrift*Math.max(0,p-shot.arrival)/(1-shot.arrival||1),elevation:lerp(shot.from.elevation,shot.to.elevation,u),zoom:lerp(shot.from.zoom,shot.to.zoom,u)};
+ office.cameraFrame({...camera,deferred:true});office.renderFrame(time+2);
+ if(selected){const anchor=office.anchor(selected),bottom=el('card').getBoundingClientRect().bottom,x=Math.min(950,Math.max(130,anchor.x)),y=300+anchor.y;const startX=Math.min(870,Math.max(170,x));el('leader').querySelector('path').setAttribute('d',`M ${startX} ${bottom} C ${startX} ${bottom+65},${x} ${y-60},${x} ${y}`);el('leader').querySelector('circle').setAttribute('cx',x);el('leader').querySelector('circle').setAttribute('cy',y);}
+ const entrance=smooth(clamp(time/.24));el('card').style.opacity=String(.5+.5*entrance);el('card').style.transform=`translateY(${(1-entrance)*18}px)`;
+ return {time,camera,agentId:selected,status:state.agents.find(a=>a.id===selected)?.live_status||null,task:el('task').textContent,skill:el('skill').textContent,connected};
+}
+function evidence(){return {captured_at:new Date().toISOString(),connected,last_signal_age_ms:Date.now()-lastSignal,shot,time:lastTime,history,card:{name:el('name').textContent,task:el('task').textContent,skill:el('skill').textContent}};}
+window.OfficeCapture={ready:false,shot:configure,seek,evidence,dispose(){eventSource?.close();clearInterval(watchdog);office?.dispose();connected=false;this.ready=false;},get observedTask(){return text(state?.agents.find(a=>a.id===selected)?.current_task);},get observedRunId(){return state?.agents.find(a=>a.id===selected)?.last_run?.run_id||null;},get agents(){return state?.agents.map(a=>({id:a.id,name:a.short_name,status:a.live_status,task:a.current_task,skill:a.current_skill}))||[];}};
+try{
+ const response=await fetch('/api/office',{cache:'no-store',signal:AbortSignal.timeout(7000)});if(!response.ok)throw Error('No se pudo conectar la oficina');accept(await response.json());
+ eventSource=new EventSource('/api/events');eventSource.addEventListener('office',event=>{try{accept(JSON.parse(event.data));}catch(error){fail(error.message);}});eventSource.addEventListener('heartbeat',()=>{lastSignal=Date.now();});eventSource.onerror=()=>fail('La señal de la oficina se interrumpió.');
+ watchdog=setInterval(()=>{if(Date.now()-lastSignal>6500)fail('La señal de la oficina venció.');},1000);
+ configure();window.OfficeCapture.ready=true;
+}catch(error){fail(error.message);window.OfficeCapture.error=error.message;}
+</script></body></html>

@@ -1,6 +1,6 @@
 """Render contained stills with two independent actions via the installed motion renderer.
 
-Config: assets[{id,file,duration,camera,action,accent}], relative image paths.
+Config: assets[{id,file,duration,camera,action,accent,label?,detail?}], relative image paths.
 `--stills` prepares entry/mid/end frames before video. No assets are generated or
 downloaded. A contextual animation is explanatory artwork, never real telemetry.
 Requires existing Node/motion renderer, browser, Pillow and FFmpeg/ffprobe.
@@ -10,6 +10,17 @@ from pathlib import Path
 import re
 
 from common import digest, input_file, output_path, probe, read_json, resolve, run, stream, write_json
+
+
+def annotation_params(item):
+    """Optional informative text; absent fields preserve earlier configurations."""
+    label = item.get('label', item.get('title', ''))
+    detail = item.get('detail', '')
+    if not isinstance(label, str) or not isinstance(detail, str):
+        raise ValueError('label/detail must be strings')
+    if len((label + ' ' + detail).split()) > 8:
+        raise ValueError('Keep label and detail within eight words total')
+    return {key: value for key, value in (('label', label), ('detail', detail)) if value.strip()}
 
 
 def main():
@@ -26,6 +37,7 @@ def main():
         image=input_file(resolve(config_path.parent,item['file']));duration=float(item.get('duration',1.6));frames=round(duration*fps)
         if frames<2 or abs(duration*fps-frames)>1e-6:raise ValueError('Duration must be an exact positive frame count')
         params={k:item[k] for k in ('camera','action')};params.update(image_url=image.as_uri(),duration=duration,accent=item.get('accent','#91e2c0'))
+        annotation=annotation_params(item);params.update(annotation)
         parameter_file=out/(ident+'.json');write_json(parameter_file,params)
         command=[args.node,renderer,'--marca','infinite-process','--template',template,'--params-file',parameter_file,'--fps',fps,'--workers','2']
         if args.stills:
@@ -40,6 +52,7 @@ def main():
         records.append({'id':ident,'file':str(image),'source_sha256':digest(image),'frames':frames,'fps':fps,'duration':frames/fps,
                         'camera':{'type':item['camera'],'range':[0,duration]},'context_action':{'parameters':item['action'],'range':[.1,duration-1/fps]},
                         'independent_actions':2,'unobscured_by_transitions':True,'interpretation':'Illustration, not execution evidence',
+                        'informative_label':annotation,
                         'insert':str(out/(ident+'.mp4')) if not args.stills else None})
         print(f'{ident}: {"stills" if args.stills else str(frames)+" frames"} / camera + {item["action"]["type"]}',flush=True)
     write_json(out/('preflight.json' if args.stills else 'inserts.json'),records)

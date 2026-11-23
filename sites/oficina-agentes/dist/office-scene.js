@@ -90,19 +90,22 @@ export function createOffice(container,agents,onSelect) {
     const ring=new THREE.Mesh(new THREE.RingGeometry(.55,.62,48),new THREE.MeshBasicMaterial({color:accent,transparent:true,opacity:.95,side:THREE.DoubleSide}));ring.rotation.x=-Math.PI/2;ring.position.set(0,.23,.95);ring.visible=false;group.add(ring);
     const beacon=sphere(.09,stateColors.idle,.89,1.42,-.24,group);beacon.material=mat(stateColors.idle).clone();
     const activityRing=new THREE.Mesh(new THREE.RingGeometry(.67,.71,48),new THREE.MeshBasicMaterial({color:stateColors.active,transparent:true,opacity:.7,side:THREE.DoubleSide}));activityRing.rotation.x=-Math.PI/2;activityRing.position.set(0,.24,.95);activityRing.visible=false;group.add(activityRing);
-    const label=document.createElement('button');label.className='agent-label';label.style.maxWidth='190px';label.style.textAlign='left';label.setAttribute('aria-label',`Ver ficha: ${agent.name}`);label.addEventListener('click',()=>onSelect(agent.id));
+    const label=document.createElement('button');label.className='agent-label';label.style.maxWidth='220px';label.style.textAlign='left';label.setAttribute('aria-label',`Ver ficha: ${agent.name}`);label.addEventListener('click',()=>onSelect(agent.id));
     const nameLabel=document.createElement('span');nameLabel.textContent=agent.short_name;label.append(nameLabel);
-    const taskBadge=document.createElement('span');Object.assign(taskBadge.style,{display:'none',maxWidth:'175px',overflow:'hidden',textOverflow:'ellipsis',fontSize:'11px',lineHeight:'1.45',paddingTop:'3px',whiteSpace:'nowrap'});label.append(taskBadge);labelsRoot.append(label);
-    stations.set(agent.id,{group,ring,label,nameLabel,taskBadge,agent,anchor:new THREE.Vector3(x,2.6,z+.3),head,torso,eyes,arms,antenna,monitor,screenLines,beacon,activityRing,liveStatus:'idle',phase:stations.size*.77});
+    const taskBadge=document.createElement('span');Object.assign(taskBadge.style,{display:'none',maxWidth:'205px',fontSize:'11px',lineHeight:'1.45',paddingTop:'3px'});
+    const taskLine=document.createElement('span'),skillLine=document.createElement('span');
+    for(const line of [taskLine,skillLine])Object.assign(line.style,{display:'block',maxWidth:'205px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'});
+    taskBadge.append(taskLine,skillLine);label.append(taskBadge);labelsRoot.append(label);
+    stations.set(agent.id,{group,ring,label,nameLabel,taskBadge,taskLine,skillLine,agent,anchor:new THREE.Vector3(x,2.6,z+.3),head,torso,eyes,arms,antenna,monitor,screenLines,beacon,activityRing,liveStatus:'idle',phase:stations.size*.77});
   }
   const raycaster=new THREE.Raycaster(),pointer=new THREE.Vector2();let pointerStart;
   renderer.domElement.addEventListener('pointerdown',e=>pointerStart={x:e.clientX,y:e.clientY});
   renderer.domElement.addEventListener('pointerup',e=>{if(!pointerStart||Math.hypot(e.clientX-pointerStart.x,e.clientY-pointerStart.y)>5)return;const rect=renderer.domElement.getBoundingClientRect();pointer.set((e.clientX-rect.left)/rect.width*2-1,-(e.clientY-rect.top)/rect.height*2+1);raycaster.setFromCamera(pointer,camera);const hit=raycaster.intersectObjects(interactables,false)[0];if(hit)onSelect(hit.object.userData.agent);});
-  let frameId=null,lastFrame=0,dirty=true,compactLabels,animationOn=true,sceneVisible=true,disposed=false;
+  let frameId=null,lastFrame=0,dirty=true,compactLabels,animationOn=true,sceneVisible=true,disposed=false,manualFrames=false;
   const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
   function motionAllowed(){return animationOn&&!reducedMotion.matches&&!document.hidden&&sceneVisible&&container.clientWidth>0&&container.clientHeight>0;}
   function draw(){if(!container.clientWidth||!container.clientHeight)return;renderer.render(scene,camera);const w=container.clientWidth,h=container.clientHeight;for(const s of stations.values()){const p=s.anchor.clone().project(camera);s.label.style.left=`${(p.x*.5+.5)*w}px`;s.label.style.top=`${(-p.y*.5+.5)*h}px`;const show=labelsVisible||s.liveStatus==='active'||s.liveStatus==='error'||s.liveStatus==='stale';s.label.style.display=show&&p.z<1&&Math.abs(p.x)<.95&&Math.abs(p.y)<.95?'block':'none';}}
-  function pose(time,animate){
+  function pose(time,animate,deterministic=false){
     for(const s of stations.values()){
       const t=time+s.phase,active=s.liveStatus==='active',quiet=s.liveStatus==='error'||s.liveStatus==='stale';
       const moving=animate&&!quiet;
@@ -111,7 +114,7 @@ export function createOffice(container,agents,onSelect) {
       s.torso.rotation.x=active?.12:0;
       s.head.position.y=1.45+breath;
       const targetYaw=active?Math.PI+(moving?Math.sin(t*2)*.055:0):(moving?Math.sin(t*.55)*.4:0);
-      s.head.rotation.y=animate?THREE.MathUtils.lerp(s.head.rotation.y,targetYaw,.18):targetYaw;
+      s.head.rotation.y=animate&&!deterministic?THREE.MathUtils.lerp(s.head.rotation.y,targetYaw,.18):targetYaw;
       s.head.rotation.z=moving?(active?Math.sin(t*3)*.025:Math.sin(t*.8)*.045):0;
       s.head.rotation.x=active?.12:(moving?Math.sin(t*.85)*.035:0);
       const blink=moving&&(t%5.7<.12||t%5.7>5.45&&t%5.7<5.54);
@@ -127,12 +130,12 @@ export function createOffice(container,agents,onSelect) {
     }
   }
   function frame(now){
-    frameId=null;if(disposed||document.hidden)return;
+    frameId=null;if(disposed||document.hidden||manualFrames)return;
     const animate=motionAllowed();
     if(dirty||(animate&&now-lastFrame>=1000/30)){pose(now/1000,animate);draw();dirty=false;lastFrame=now;}
     if(animate)frameId=requestAnimationFrame(frame);
   }
-  function requestRender(){dirty=true;if(!disposed&&!document.hidden&&frameId===null)frameId=requestAnimationFrame(frame);}
+  function requestRender(){dirty=true;if(!disposed&&!document.hidden&&!manualFrames&&frameId===null)frameId=requestAnimationFrame(frame);}
   function updateAgents(nextAgents){
     for(const agent of nextAgents){const s=stations.get(agent.id);if(!s)continue;s.agent=agent;s.liveStatus=Object.hasOwn(stateColors,agent.live_status)?agent.live_status:'idle';
       const active=s.liveStatus==='active',statusColor=stateColors[s.liveStatus];
@@ -140,8 +143,11 @@ export function createOffice(container,agents,onSelect) {
       const currentTask=typeof agent.current_task==='string'?agent.current_task:agent.current_task?.title||'';
       const runs=Array.isArray(agent.live_runs)?agent.live_runs.filter(run=>run.status==='active'||run.live_status==='active'):[];
       s.nameLabel.textContent=(active?'● ':s.liveStatus==='error'?'! ':s.liveStatus==='stale'?'◌ ':'')+agent.short_name;
-      s.taskBadge.textContent=active?`${currentSkill?(agent.skill_evidence==='instructions_read_in_turn'?'Consulta: ':'Skill: ')+currentSkill:'Contrato propio'}${runs.length>1?` · ${runs.length} tareas`:''}`:s.liveStatus==='error'?'Error registrado':s.liveStatus==='stale'?'Sin señal reciente':'';
-      s.taskBadge.style.display=s.taskBadge.textContent?'block':'none';s.taskBadge.style.color=agent.id===selectedId?'#30233f':statusColor;
+      s.taskLine.textContent=active?currentTask:s.liveStatus==='error'?'Error registrado':s.liveStatus==='stale'?'Sin señal reciente':'';
+      s.taskLine.style.display=s.taskLine.textContent?'block':'none';
+      s.skillLine.textContent=active?`${currentSkill?(agent.skill_evidence==='instructions_read_in_turn'?'Consulta: ':agent.skill_evidence==='declared_by_operator'?'Declarada: ':'Herramienta: ')+currentSkill:'Contrato propio'}${runs.length>1?` · ${runs.length} tareas`:''}`:'';
+      s.skillLine.style.display=s.skillLine.textContent?'block':'none';
+      s.taskBadge.style.display=s.taskLine.textContent||s.skillLine.textContent?'block':'none';s.taskBadge.style.color=agent.id===selectedId?'#30233f':statusColor;
       s.label.dataset.liveStatus=s.liveStatus;s.label.title=`${agent.name} · ${stateNames[s.liveStatus]}${currentTask?' · '+currentTask:''}${currentSkill?' · Skill: '+currentSkill:''}`;
       s.label.style.borderColor=active||s.liveStatus==='error'||s.liveStatus==='stale'?statusColor:'';
       s.label.style.boxShadow=active?'0 0 0 1px #8ce4bd30, 0 4px 12px #0005':'';
@@ -151,11 +157,29 @@ export function createOffice(container,agents,onSelect) {
   }
   function resize(){const w=container.clientWidth,h=container.clientHeight;if(!w||!h)return;const compact=w<430;if(compact!==compactLabels){compactLabels=compact;labelsVisible=!compact;const toggle=document.getElementById('labels-toggle');toggle.setAttribute('aria-pressed',String(labelsVisible));toggle.classList.toggle('active',labelsVisible);container.querySelector('.scene-help').textContent=compact?'Tocá un puesto · Pellizcá para acercarte':'Arrastrá para girar · Scroll para acercarte';}renderer.setSize(w,h);const aspect=w/h,frustum=aspect<1.2?29/aspect:24;camera.left=-frustum*aspect/2;camera.right=frustum*aspect/2;camera.top=frustum/2;camera.bottom=-frustum/2;camera.updateProjectionMatrix();requestRender();}
   function reset(){camera.position.set(20,23,28);camera.zoom=1;controls.target.set(0,.35,0);camera.updateProjectionMatrix();controls.update();resize();}
+  // Explicit camera control for local production. It never changes activity.
+  function cameraFrame({target=[0,.35,0],azimuth=35,elevation=38,zoom=1,deferred=false}={}){
+    if(!Array.isArray(target)||target.length!==3||![...target,azimuth,elevation,zoom].every(Number.isFinite))throw new Error('Camera values must be finite');
+    if(elevation<15||elevation>75||zoom<.65||zoom>4.5)throw new Error('Camera elevation or zoom outside production bounds');
+    const theta=THREE.MathUtils.degToRad(azimuth),phi=THREE.MathUtils.degToRad(elevation),radius=42;
+    controls.target.fromArray(target);
+    camera.position.set(target[0]+radius*Math.cos(phi)*Math.sin(theta),target[1]+radius*Math.sin(phi),target[2]+radius*Math.cos(phi)*Math.cos(theta));
+    camera.zoom=zoom;camera.lookAt(controls.target);camera.updateProjectionMatrix();if(!deferred)draw();
+    return {target:[...target],azimuth,elevation,zoom};
+  }
+  function anchor(id){
+    const s=stations.get(id);if(!s)throw new Error('Unknown office agent');
+    const p=s.head.getWorldPosition(new THREE.Vector3()).project(camera);
+    return {world:[s.group.position.x,.65,s.group.position.z+.45],x:(p.x*.5+.5)*container.clientWidth,y:(-.5*p.y+.5)*container.clientHeight,visible:p.z<1&&Math.abs(p.x)<1&&Math.abs(p.y)<1};
+  }
+  function renderFrame(time){if(!Number.isFinite(time)||time<0)throw new Error('Frame time must be finite and nonnegative');pose(time,animationOn&&!reducedMotion.matches,true);draw();}
+  function setManualFrames(enabled){manualFrames=Boolean(enabled);if(manualFrames&&frameId!==null){cancelAnimationFrame(frameId);frameId=null;}if(!manualFrames)requestRender();}
+  function setCaptureQuality({pixelRatio=1,staticShadows=true}={}){if(!Number.isFinite(pixelRatio)||pixelRatio<.5||pixelRatio>2)throw new Error('Capture pixel ratio outside bounds');renderer.setPixelRatio(pixelRatio);renderer.shadowMap.autoUpdate=!staticShadows;renderer.shadowMap.needsUpdate=true;resize();}
   controls.addEventListener('change',requestRender);
   const observer=new ResizeObserver(resize);observer.observe(container);
   const visibilityObserver=new IntersectionObserver(entries=>{sceneVisible=entries[0]?.isIntersecting??true;if(sceneVisible)requestRender();},{threshold:0});visibilityObserver.observe(container);
   const onVisibility=()=>{if(document.hidden&&frameId!==null){cancelAnimationFrame(frameId);frameId=null;}else requestRender();};
   document.addEventListener('visibilitychange',onVisibility);reducedMotion.addEventListener('change',requestRender);
   container.querySelector('#scene-loading')?.remove();updateAgents(agents);reset();
-  return {resize,reset,updateAgents,setAnimation(enabled){animationOn=Boolean(enabled);requestRender();},animationEnabled(){return animationOn&&!reducedMotion.matches;},select(id){selectedId=id;for(const [key,s]of stations){s.ring.visible=key===id;s.label.classList.toggle('selected',key===id);s.label.setAttribute('aria-pressed',String(key===id));s.taskBadge.style.color=key===id?'#30233f':stateColors[s.liveStatus];}requestRender();},filter(value){area=value;for(const s of stations.values())s.label.classList.toggle('dimmed',!!area&&s.agent.department!==area);requestRender();},zoom(multiplier){camera.zoom=Math.min(2.6,Math.max(.65,camera.zoom*multiplier));camera.updateProjectionMatrix();controls.update();requestRender();},labels(visible){labelsVisible=visible;requestRender();},dispose(){disposed=true;if(frameId!==null)cancelAnimationFrame(frameId);observer.disconnect();visibilityObserver.disconnect();document.removeEventListener('visibilitychange',onVisibility);reducedMotion.removeEventListener('change',requestRender);controls.dispose();scene.traverse(object=>{object.geometry?.dispose();if(object.material){for(const material of Array.isArray(object.material)?object.material:[object.material]){material.map?.dispose();material.dispose();}}});renderer.dispose();renderer.domElement.remove();for(const s of stations.values())s.label.remove();}};
+  return {resize,reset,updateAgents,cameraFrame,anchor,renderFrame,setManualFrames,setCaptureQuality,setAnimation(enabled){animationOn=Boolean(enabled);requestRender();},animationEnabled(){return animationOn&&!reducedMotion.matches;},select(id){selectedId=id;for(const [key,s]of stations){s.ring.visible=key===id;s.label.classList.toggle('selected',key===id);s.label.setAttribute('aria-pressed',String(key===id));s.taskBadge.style.color=key===id?'#30233f':stateColors[s.liveStatus];}requestRender();},filter(value){area=value;for(const s of stations.values())s.label.classList.toggle('dimmed',!!area&&s.agent.department!==area);requestRender();},zoom(multiplier){camera.zoom=Math.min(2.6,Math.max(.65,camera.zoom*multiplier));camera.updateProjectionMatrix();controls.update();requestRender();},labels(visible){labelsVisible=visible;requestRender();},dispose(){disposed=true;if(frameId!==null)cancelAnimationFrame(frameId);observer.disconnect();visibilityObserver.disconnect();document.removeEventListener('visibilitychange',onVisibility);reducedMotion.removeEventListener('change',requestRender);controls.dispose();scene.traverse(object=>{object.geometry?.dispose();if(object.material){for(const material of Array.isArray(object.material)?object.material:[object.material]){material.map?.dispose();material.dispose();}}});renderer.dispose();renderer.domElement.remove();for(const s of stations.values())s.label.remove();}};
 }

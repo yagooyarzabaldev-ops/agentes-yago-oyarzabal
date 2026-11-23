@@ -16,7 +16,7 @@ from unittest.mock import patch
 from marketing.agents import Agents, BRIEF, Workflow
 from marketing.config import Config
 from marketing.store import Store
-from marketing.telemetry import DATABASE_NAME, activity, main, process_probe, read_activity
+from marketing.telemetry import DATABASE_NAME, PROGRESS_MAX_BYTES, activity, main, process_probe, read_activity, report_progress
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -213,6 +213,77 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(data['runs'][0]['source'], 'local_command')
         self.assertNotIn('PRIVATE_COMMAND_CONTENT', json.dumps(data))
         self.assertNotIn(sys.executable, json.dumps(data))
+
+    def test_real_progress_changes_task_without_changing_identity_or_state(self):
+        with patch('marketing.telemetry.HEARTBEAT_INTERVAL_SECONDS', 0.03):
+            with activity(self.root, '13-motion', 'Preparando imágenes', skill_id='motion-graphics') as scope:
+                env = scope.child_environment()
+                initial = read_activity(self.root)['runs'][0]
+                with patch.dict(os.environ, {'MARKETING_PROGRESS_FILE': env['MARKETING_PROGRESS_FILE']}):
+                    self.assertTrue(report_progress('Animando Montaje · imagen 3/10'))
+                deadline = time.monotonic() + 2
+                current = initial
+                while current['task'] == initial['task'] and time.monotonic() < deadline:
+                    time.sleep(0.04)
+                    current = read_activity(self.root)['runs'][0]
+                self.assertEqual(current['task'], 'Animando Montaje · imagen 3/10')
+                self.assertEqual(current['run_id'], initial['run_id'])
+                self.assertEqual(current['skill_id'], initial['skill_id'])
+                self.assertEqual(current['status'], 'active')
+                self.assertTrue(current['verified_active'])
+                self.assertNotEqual(current['heartbeat_at'], initial['heartbeat_at'])
+            self.assertFalse(Path(env['MARKETING_PROGRESS_FILE']).exists())
+            finished = read_activity(self.root)['runs'][0]
+            scope._heartbeat()  # A late updater cannot reopen a completed run.
+            self.assertEqual(read_activity(self.root)['runs'][0], finished)
+            self.assertEqual(finished['status'], 'completed')
+
+    def test_progress_is_bounded_sanitized_and_ignores_unrelated_fields(self):
+        with activity(self.root, '13-motion', 'Preparando imágenes') as scope:
+            target = Path(scope.child_environment()['MARKETING_PROGRESS_FILE'])
+            for payload in (b'not json', b'[]', b'{"task":4}', b'{"task":""}', b'x' * (PROGRESS_MAX_BYTES + 1)):
+                target.write_bytes(payload)
+                scope._heartbeat()
+                self.assertEqual(read_activity(self.root)['runs'][0]['task'], 'Preparando imágenes')
+            target.write_text(json.dumps({'task':'Verificando token=PRIVATE_CREDENTIAL\nPRIVATE_PROMPT',
+                                          'command':'PRIVATE_COMMAND','environment':'PRIVATE_ENV'}), encoding='utf-8')
+            scope._heartbeat()
+            result = read_activity(self.root)
+            self.assertEqual(result['runs'][0]['task'], 'Verificando [dato omitido]')
+            self.assertNotIn('PRIVATE_', json.dumps(result))
+            self.assertNotIn(str(target), json.dumps(result))
+
+    def test_progress_environment_is_unique_and_fast_child_phase_is_retained(self):
+        inherited = self.root / 'parent-progress.json'
+        inherited.write_text('{"task":"Parent work"}', encoding='utf-8')
+        script = ('import os,json; from pathlib import Path; '
+                  'p=Path(os.environ["MARKETING_PROGRESS_FILE"]); '
+                  'assert p.stem==os.environ["MARKETING_PROGRESS_RUN_ID"]; '
+                  'assert os.environ["MARKETING_PROGRESS_AGENT_ID"]=="13-motion"; '
+                  'p.write_text(json.dumps({"task":"Verificando 48 fotogramas","ignored":"PRIVATE_PAYLOAD"}),encoding="utf-8")')
+        with patch.dict(os.environ, {'MARKETING_PROGRESS_FILE':str(inherited),
+                                     'MARKETING_PROGRESS_RUN_ID':'parent','MARKETING_PROGRESS_AGENT_ID':'00-orquestador'}):
+            result = main(['run','--agent','13-motion','--task','Render inicial','--root',str(self.root),'--',sys.executable,'-c',script])
+            self.assertEqual(os.environ['MARKETING_PROGRESS_FILE'], str(inherited))
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(inherited.read_text(encoding='utf-8'))['task'], 'Parent work')
+        data = read_activity(self.root)
+        self.assertEqual(data['runs'][0]['task'], 'Verificando 48 fotogramas')
+        self.assertEqual(data['runs'][0]['status'], 'completed')
+        self.assertNotIn('PRIVATE_', json.dumps(data))
+        self.assertEqual(list((self.root/'runtime/office-progress').glob('*')), [])
+
+    def test_optional_progress_helper_does_not_fail_when_unavailable(self):
+        with patch.dict(os.environ, {'MARKETING_PROGRESS_FILE':''}):
+            self.assertFalse(report_progress('Fase real'))
+        with patch.dict(os.environ, {'MARKETING_PROGRESS_FILE':str(self.root/'missing/progress.json')}):
+            self.assertFalse(report_progress('Fase real'))
+        with activity(self.root,'13-motion','Inicio') as scope:
+            env = scope.child_environment()
+            self.assertTrue(Path(env['MARKETING_PROGRESS_FILE']).is_relative_to(self.root/'runtime'))
+            with patch.dict(os.environ, {'MARKETING_PROGRESS_FILE':env['MARKETING_PROGRESS_FILE']}):
+                self.assertTrue(report_progress('Render secret=PRIVATE_SECRET\nPRIVATE_SECOND_LINE'))
+            self.assertNotIn('PRIVATE_', Path(env['MARKETING_PROGRESS_FILE']).read_text(encoding='utf-8'))
 
     def test_agents_instrumentation_uses_contract_without_claiming_skill(self):
         config = self.config()

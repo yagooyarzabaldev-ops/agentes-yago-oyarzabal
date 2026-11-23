@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HEARTBEAT_INTERVAL_SECONDS = 2
 STALE_AFTER_SECONDS = 10
 DATABASE_NAME = 'office-activity.sqlite3'
+PROGRESS_MAX_BYTES = 4096
 IDENTIFIER = re.compile(r'^[a-zA-Z0-9_.:-]{1,100}$')
 _SCHEMA_LOCK = threading.Lock()
 
@@ -46,6 +47,29 @@ def brief_text(value, limit=160):
     # A credential accidentally pasted as a long unbroken token is not a title.
     value = re.sub(r'\b[A-Za-z0-9_+/=-]{48,}\b', '[dato omitido]', value)
     return ''.join(char for char in value if ord(char) >= 32).strip()[:limit]
+
+
+def report_progress(task):
+    """Publish a factual phase for this wrapped process; metadata failure is harmless."""
+    destination = os.environ.get('MARKETING_PROGRESS_FILE')
+    title = brief_text(task)
+    if not destination or not title:
+        return False
+    target = Path(destination)
+    temporary = target.with_name(target.name + f'.{os.getpid()}.{threading.get_ident()}.tmp')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            json.dump({'task': title}, stream, ensure_ascii=False)
+        os.replace(temporary, target)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def identifier(value, label, optional=False):
@@ -175,6 +199,7 @@ class Activity:
         self._stop = threading.Event()
         self._thread = None
         self._entered = False
+        self.progress_path = None
 
     def __enter__(self):
         if self._entered:
@@ -204,23 +229,78 @@ class Activity:
 
     def _pulse(self):
         while not self._stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            self._heartbeat()
+
+    def child_environment(self):
+        """Give this child its own bounded metadata channel, never its parent's."""
+        environment = os.environ.copy()
+        for key in ('MARKETING_PROGRESS_FILE', 'MARKETING_PROGRESS_RUN_ID', 'MARKETING_PROGRESS_AGENT_ID'):
+            environment.pop(key, None)
+        if not self.available:
+            return environment
+        try:
+            directory = self.path.parent / 'office-progress'
+            directory.mkdir(parents=True, exist_ok=True)
+            if self.progress_path is None:
+                candidate = directory / (self.run_id + '.json')
+                descriptor = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, 'w', encoding='utf-8') as target:
+                    json.dump({'task': self.task}, target, ensure_ascii=False)
+                self.progress_path = candidate
+            environment['MARKETING_PROGRESS_FILE'] = str(self.progress_path)
+            environment['MARKETING_PROGRESS_RUN_ID'] = self.run_id
+            environment['MARKETING_PROGRESS_AGENT_ID'] = self.agent_id
+        except OSError:
+            # Progress metadata is optional; the real command must still run.
+            pass
+        return environment
+
+    def _progress_task(self):
+        if self.progress_path is None:
+            return self.task
+        try:
+            with self.progress_path.open('rb') as source:
+                payload = source.read(PROGRESS_MAX_BYTES + 1)
+            if len(payload) > PROGRESS_MAX_BYTES:
+                return self.task
+            record = json.loads(payload)
+            if isinstance(record, dict):
+                return brief_text(record.get('task')) or self.task
+            return self.task
+        except (OSError, ValueError, UnicodeError):
+            return self.task
+
+    def _heartbeat(self):
+        if not self.available:
+            return
+        task = self._progress_task()
+        try:
+            db = connect(self.path)
             try:
-                db = connect(self.path)
-                try:
-                    with db:
-                        db.execute("UPDATE runs SET heartbeat_at=? WHERE run_id=? AND status='active'",
-                                   (now(), self.run_id))
-                finally:
-                    db.close()
-            except (OSError, sqlite3.Error):
-                # Readers mark stale records instead of inventing activity.
-                continue
+                with db:
+                    changed = db.execute("UPDATE runs SET heartbeat_at=?,task=? WHERE run_id=? AND status='active'",
+                                         (now(), task, self.run_id)).rowcount
+                if changed:
+                    self.task = task
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error):
+            # Readers mark stale records instead of inventing activity.
+            pass
+
+    def _remove_progress(self):
+        if self.progress_path is not None:
+            try:
+                self.progress_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def __exit__(self, exc_type, exc_value, traceback):
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=4)
         if not self.available:
+            self._remove_progress()
             return False
         status = 'completed'
         if exc_type is not None:
@@ -228,18 +308,21 @@ class Activity:
         elif self.exit_code not in (None, 0):
             status = 'error'
         timestamp = now()
+        task = self._progress_task()
         try:
             db = connect(self.path)
             try:
                 with db:
-                    db.execute('UPDATE runs SET status=?,finished_at=?,heartbeat_at=?,exit_code=? WHERE run_id=?',
-                               (status, timestamp, timestamp, self.exit_code, self.run_id))
+                    db.execute('UPDATE runs SET status=?,finished_at=?,heartbeat_at=?,exit_code=?,task=? WHERE run_id=?',
+                               (status, timestamp, timestamp, self.exit_code, task, self.run_id))
                     db.execute('INSERT INTO events(run_id,kind,at,status,exit_code) VALUES(?,?,?,?,?)',
                                (self.run_id, status, timestamp, status, self.exit_code))
             finally:
                 db.close()
         except (OSError, sqlite3.Error):
             warnings.warn('No se pudo registrar el cierre de la actividad; aparecerá sin señal vigente.', RuntimeWarning)
+        finally:
+            self._remove_progress()
         return False
 
 
@@ -325,7 +408,7 @@ def main(argv=None):
         parser.error(str(exc))
     try:
         with scope:
-            process = subprocess.Popen(command)
+            process = subprocess.Popen(command, env=scope.child_environment())
             try:
                 scope.exit_code = process.wait()
             except KeyboardInterrupt:

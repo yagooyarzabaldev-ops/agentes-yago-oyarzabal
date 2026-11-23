@@ -7,12 +7,26 @@ html,body{width:1080px;height:1920px;overflow:hidden;margin:0;background:#10162f
 #original{display:block;width:100%;height:100%}
 #action{position:absolute;inset:0;width:100%;height:100%;overflow:visible;filter:drop-shadow(0 3px 4px #10151fcc)}
 path,circle,rect{vector-effect:non-scaling-stroke;stroke-linecap:round;stroke-linejoin:round}
+#info{display:none;position:absolute;left:80px;top:210px;width:860px;box-sizing:border-box;padding:12px 22px;border-left:5px solid var(--label-accent,#91e2c0);border-radius:0 17px 17px 0;background:linear-gradient(110deg,#111820f5,#111820db);color:#fff6ed;font-family:"Segoe UI",sans-serif;box-shadow:0 10px 28px #0004;z-index:2}
+#info-label{font-size:56px;line-height:1.12;font-weight:800;letter-spacing:-1px;white-space:nowrap}
+#info-detail{font-size:38px;line-height:1.16;font-weight:550;margin-top:6px;color:#e3d8ee;white-space:nowrap}
 </style></head><body>
 <img id="back" alt=""><div id="art"><img id="original" alt=""><svg id="action" aria-hidden="true"></svg></div>
+<aside id="info"><div id="info-label"></div><div id="info-detail"></div></aside>
 <script src="../../content/construccion/motion-runtime.js"></script><script>
 const original=document.getElementById('original'),back=document.getElementById('back');
 const art=document.getElementById('art'),svg=document.getElementById('action');
 const camera=MG.get('camera','push'),action=MG.get('action',{}),color=MG.get('accent','#91e2c0');
+const info=document.getElementById('info'),infoLabel=document.getElementById('info-label'),infoDetail=document.getElementById('info-detail');
+const label=MG.get('label',MG.get('title','')),detail=MG.get('detail','');
+if(typeof label!=='string'||typeof detail!=='string')throw Error('label/detail must be strings');
+const annotationWords=(label+' '+detail).trim().split(/\s+/).filter(Boolean).length;
+if(annotationWords>8)throw Error('Keep label and detail within eight words total');
+if(label.trim()||detail.trim()){
+ info.style.display='block';info.style.setProperty('--label-accent',color);
+ infoLabel.textContent=label;infoDetail.textContent=detail;
+ if(!label.trim())infoLabel.style.display='none';if(!detail.trim())infoDetail.style.display='none';
+}
 const clamp=x=>Math.max(0,Math.min(1,x)),ease=x=>x*x*(3-2*x);
 let iw,ih,fw,fh,path,dot,cursor,boxes=[],nodes=[];
 function shape(type,attrs){const el=document.createElementNS('http://www.w3.org/2000/svg',type);for(const[k,v]of Object.entries(attrs))el.setAttribute(k,String(v));svg.appendChild(el);return el}
@@ -64,13 +78,17 @@ MG.onFrame(t=>{
  }else if(action.type==='checks')boxes.forEach((el,i)=>el.style.strokeDashoffset=1-clamp(q*boxes.length-i));
  else if(action.type==='pulse')nodes.forEach((el,i)=>{const v=(p*1.1+i/3)%1;el.setAttribute('r',(Number(action.radius||.04)+v*.04)*iw);el.style.opacity=(1-v)*.8});
  // Review API: rendered image remains contained; the action is a separate SVG layer.
- window.__imageActionReview={camera,action:action.type,original_contained:fw*z<=1080&&fh*z<=1920,progress:p,context_progress:q};
+ const annotationRect=info.getBoundingClientRect();
+ window.__imageActionReview={camera,action:action.type,original_contained:fw*z<=1080&&fh*z<=1920,progress:p,context_progress:q,
+  annotation:{label,detail,words:annotationWords,visible:info.style.display==='block',bounds:{left:annotationRect.left,top:annotationRect.top,right:annotationRect.right,bottom:annotationRect.bottom}}};
 });
 (async()=>{
  const src=MG.get('image_url','');if(!src.startsWith('file:'))throw Error('Use a local image file URL');
  original.src=src;back.src=src;await Promise.all([original.decode(),back.decode()]);
  iw=original.naturalWidth;ih=original.naturalHeight;const fit=Math.min(1080/iw,1920/ih);fw=iw*fit;fh=ih*fit;
  art.style.cssText=`width:${fw}px;height:${fh}px;left:${(1080-fw)/2}px;top:${(1920-fh)/2}px`;
- svg.setAttribute('viewBox',`0 0 ${iw} ${ih}`);build();await MG.ready();
+ svg.setAttribute('viewBox',`0 0 ${iw} ${ih}`);build();await document.fonts.ready;
+ if(info.style.display==='block'&&(infoLabel.scrollWidth>infoLabel.clientWidth||infoDetail.scrollWidth>infoDetail.clientWidth||info.getBoundingClientRect().bottom>350))throw Error('Informative label does not fit the safe area; shorten its text');
+ await MG.ready();
 })().catch(e=>window.__mgError=e.message);
 </script></body></html>

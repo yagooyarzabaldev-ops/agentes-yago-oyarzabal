@@ -20,6 +20,7 @@ from .config import AppError
 from .composio_files import StagingError, stage_file, verify_download
 from .media import verify_video
 from .store import Store, digest, file_digest, now, write_json
+from .telemetry import report_progress
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CLI_ROOT = Path('D:/Herramientas/marketing/composio')
@@ -129,6 +130,7 @@ class InstagramPublisher:
         return self.cli.proxy(snap['account'], snap['api_version'], resource, method, body)
 
     def _identity(self, snap):
+        report_progress('Verificando la cuenta de Instagram por Composio')
         identity = self._request(snap, 'me?fields=user_id,username,account_type')
         if str(identity.get('user_id')) != snap['instagram_user_id'] or identity.get('username') != snap['username']:
             raise AppError('La conexión de Composio no corresponde a la cuenta del paquete.')
@@ -138,6 +140,7 @@ class InstagramPublisher:
 
     def check(self):
         snap = self.snapshot()
+        report_progress('Revisando formato y huella del video para Instagram')
         verify_video(self.package['video'])
         self._identity(snap)
         result = {**snap, 'state': 'checked', 'publication_performed': False}
@@ -205,11 +208,20 @@ class InstagramPublisher:
         return {k: record[k] for k in keys if k in record}
 
     def _stage(self, snap, kind):
+        label = 'video' if kind == 'video' else 'portada'
         if self.package.get(kind + '_stage_receipt'):
+            report_progress(f'Revisando la carga preparada: {label}')
             receipt = json.loads(Path(self.package[kind + '_stage_receipt']).read_text(encoding='utf-8-sig'))
         else:
+            report_progress(f'Cargando {label} en Composio')
             try:
-                receipt = (self.stager or stage_file)(self.package[kind], self.runtime / 'files' / kind)
+                if self.stager:
+                    receipt = self.stager(self.package[kind], self.runtime / 'files' / kind)
+                else:
+                    receipt = stage_file(
+                        self.package[kind], self.runtime / 'files' / kind,
+                        progress=lambda done, total: report_progress(
+                            f'Cargando {label} en Composio: {done} de {total} bloques'))
             except StagingError:
                 raise AppError(f'No se pudo preparar {kind} por Composio. Consultá el comprobante privado de carga.') from None
         if receipt.get('status') != 'verified' or receipt.get('sha256') != snap[kind + '_sha256']:
@@ -223,6 +235,7 @@ class InstagramPublisher:
         # Temporary URLs can expire after staging; recheck exact bytes and public redirects.
         target = self.runtime / ('precreate-' + kind + Path(self.package[kind]).suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
+        report_progress(f'Comprobando que la carga de {label} coincide con el original')
         try:
             verify_download(url, target, snap[kind + '_sha256'], receipt['bytes'])
         except StagingError:
@@ -232,6 +245,7 @@ class InstagramPublisher:
         return url
 
     def _verify(self, snap, record):
+        report_progress('Verificando el Reel publicado y su enlace de Instagram')
         media = self._request(snap, record['media_id'] + '?fields=id,username,caption,permalink,media_product_type,is_ai_generated,is_shared_to_feed')
         expected = {'id': record['media_id'], 'username': snap['username'], 'caption': snap['caption'],
                     'media_product_type': 'REELS', 'is_ai_generated': snap['is_ai_generated'],
@@ -244,6 +258,7 @@ class InstagramPublisher:
         record.update(state='published_verified', published_url=media['permalink'], verification_pending=False,
                       verification=media, verified_at=now())
         self._save(record)
+        report_progress('Reel publicado: cuenta, texto, etiqueta IA y enlace verificados')
 
     def publish(self, confirmation):
         snap = self.snapshot()
@@ -258,6 +273,7 @@ class InstagramPublisher:
                 return self.summary(record)
             if record['state'] in ('create_unknown', 'publish_unknown', 'failed'):
                 raise AppError('Hay un envío incierto o fallido. Reconciliá el estado remoto; no se reintenta ni se crea otro contenedor.')
+            report_progress('Revisando el video definitivo antes de la publicación')
             verify_video(self.package['video'])
             self._identity(snap)
             if record.get('media_id'):
@@ -272,12 +288,15 @@ class InstagramPublisher:
                     body['audio_name'] = snap['audio_name']
                 record.update(state='create_unknown', container_attempts=record['container_attempts'] + 1)
                 self._save(record)
+                report_progress('Preparando el Reel con portada, música y etiqueta IA')
                 result = self._request(snap, snap['instagram_user_id'] + '/media', 'POST', body)
                 if not str(result.get('id', '')).isdigit():
                     raise AppError('No se recibió el ID del contenedor. Se bloquean reintentos.')
                 record.update(state='processing', container_id=str(result['id']))
                 self._save(record)
+                report_progress('Instagram está procesando el Reel preparado')
                 return self.summary(record)
+            report_progress('Consultando si Instagram terminó de procesar el Reel')
             status = self._request(snap, record['container_id'] + '?fields=status_code')
             if status.get('status_code') in ('ERROR', 'EXPIRED'):
                 record.update(state='failed')
@@ -289,6 +308,7 @@ class InstagramPublisher:
                 return self.summary(record)
             record.update(state='publish_unknown', publication_attempts=record['publication_attempts'] + 1)
             self._save(record)
+            report_progress('Publicando el Reel autorizado en Instagram')
             result = self._request(snap, snap['instagram_user_id'] + '/media_publish', 'POST', {'creation_id': record['container_id']})
             if not str(result.get('id', '')).isdigit():
                 raise AppError('No se recibió el ID de publicación. Se bloquean reintentos.')
@@ -316,6 +336,7 @@ class InstagramPublisher:
             if record.get('media_id'):
                 self._verify(snap, record)
             elif record.get('container_id'):
+                report_progress('Consultando el procesamiento del Reel en Instagram')
                 remote = self._request(snap, record['container_id'] + '?fields=status_code')
                 return {**self.summary(record), 'container_status': remote.get('status_code')}
             return self.summary(record)

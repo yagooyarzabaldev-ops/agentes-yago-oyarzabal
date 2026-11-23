@@ -56,6 +56,8 @@ class ComposioInstagramTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch('marketing.composio_instagram.PROJECT_ROOT', self.root).start()
         patch('marketing.composio_instagram.verify_video', return_value={'width': 1080}).start()
+        # Simulated publications must not appear as real live-office progress.
+        patch('marketing.composio_instagram.report_progress', return_value=False).start()
         self.delivery = self.root / 'entregas/example'
         self.delivery.mkdir(parents=True)
         (self.delivery / 'video.mp4').write_bytes(b'Approved MP4 bytes')
