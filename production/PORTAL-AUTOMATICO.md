@@ -59,6 +59,18 @@ La función `record_environment_blocker(root, job_id)` permite recuperar un bloq
 
 `worker.log` tiene mensajes de operación y los archivos `.codex.log` contienen el registro privado de cada ejecución. Todos viven en `runtime/`, fuera de Git. La oficina recibe actividad real únicamente durante producción y comprobación; esperar pedidos no simula que un agente está produciendo.
 
+## Vista pública de actividad de la oficina
+
+La oficina privada conserva su acceso y sus datos. El portal ofrece una vista pública separada con los puestos y sus estados observados; no es una captura de pantalla ni una transmisión de las conversaciones. Los nombres y descripciones visibles se definen en el frontend estático.
+
+`marketing.office_public.PublicOfficeRelay` toma `build_snapshot` y reconstruye exclusivamente `{schema_version: 1, observed_at, agents: [{id, status, signal_at, source}]}`. Los IDs pertenecen a `marketing.office.ROLES`; los estados posibles son `active`, `idle`, `completed`, `error`, `stale` e `interrupted`, y las fuentes son `codex`, `cli` o `none`. No se envían tareas, textos, nombres de clientes, pedidos, ejecuciones, skills, prompts, rutas, historial ni otros campos del snapshot privado. `observed_at` conserva la fecha de observación original.
+
+Un puesto aparece activo únicamente con una ejecución en `live_runs` que tenga `verified_active: true`, estado `active` y una señal con antigüedad máxima de 90 segundos para Codex o 10 segundos para CLI/comandos instrumentados. Una afirmación de actividad sin esa evidencia, una fecha futura o una señal vencida no basta; queda sin actividad acreditada. Los registros de pruebas y fuentes desconocidas no acreditan actividad pública.
+
+El worker inicia y detiene un hilo independiente que envía la proyección por `POST /api/office-state`, usando `Portal().call('/office-state', ...)` y la conexión privada ya existente del portal. Publica cada tres segundos después de una respuesta correcta; los fallos aumentan la espera a 6, 12, 24 y hasta 30 segundos. Su cliente es independiente del heartbeat de producción de 30 segundos y de la cola. Una respuesta perdida solo deja la vista pública sin señal reciente: no repite ni bloquea un reel. Al detenerse, el hilo recibe la señal de cierre y la espera de terminación es acotada; una solicitud de red en curso conserva el timeout del conector.
+
+`runtime/office-public-status.json` guarda únicamente `ok`, `updated_at` y, si corresponde, el tipo de excepción en `error_type`; nunca copia su mensaje ni la respuesta remota. El backend vuelve a comprobar la vigencia de cada señal al consultarla y deja de declarar conectada la vista tras 20 segundos sin una observación vigente. La instalación del código no inicia el envío: empieza al arrancar o reiniciar expresamente el worker, después de desplegar el endpoint del portal.
+
 ## Verificación y límites
 
 Las pruebas del módulo usan archivos temporales y dobles de Codex/FFmpeg/portal; no llaman modelos ni producen cargos. Un test aprobado no acredita generación real con la sesión actual, acceso a Pinterest, escucha completa ni aceptación del resultado. La primera producción real debe conservar esos límites en su reporte y su evidencia.

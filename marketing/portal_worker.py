@@ -18,6 +18,7 @@ import uuid
 
 from .config import AppError, Config
 from .portal import Portal, validate_id
+from .office_public import PublicOfficeRelay
 from .store import Store, file_digest, now, write_json
 from .telemetry import activity, process_probe
 
@@ -575,6 +576,7 @@ class Worker:
         self.portal = portal or Portal(root=root)
         self.root = self.portal.config.root
         self.runtime = self.root / 'runtime' / 'portal'
+        self.public_office = PublicOfficeRelay(self.root)
         self.executor = executor
         self.validator = validator
         self.run_id = uuid.uuid4().hex
@@ -784,6 +786,7 @@ class Worker:
         with Store(self.root / 'runtime').lock('portal-worker'):
             self.show_blocked() if self.environment_blocked() else self.transition('idle')
             self.start_heartbeat()
+            self.public_office.start()
             try:
                 while not self.requested_stop():
                     try:
@@ -803,6 +806,7 @@ class Worker:
                             break
                         time.sleep(1)
             finally:
+                self.public_office.stop()
                 self.stop_heartbeat()
                 self.transition('stopped', 'blocked' if self.environment_blocked() else None,
                                 self.blocker['message'] if self.blocker else 'Ejecutor detenido.')
