@@ -13,6 +13,7 @@ El estándar es voz real y tono natural; cámara cerca de la mitad del tiempo, a
 - [Perfil operativo versionado](config/video-style.json).
 - [Selección y procedencia de la música vigente](production/music-default.json).
 - [Publicación de Instagram por Composio, sin navegador](production/COMPOSIO-INSTAGRAM.md).
+- [Portal de pedidos: un reel diario, sin aprobaciones humanas](production/PORTAL-AUTOMATICO.md).
 - [Registro de aprobación y huella del video base](production/baseline.json).
 - [Brief para la próxima pieza](production/BRIEF-PROXIMO-VIDEO.md).
 - [Biblioteca de las 17 referencias y enlaces originales](content/referencias/diseno-ia/README.md).

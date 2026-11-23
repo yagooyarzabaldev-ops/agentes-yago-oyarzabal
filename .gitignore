@@ -25,5 +25,7 @@ sites/**/.openai/
 sites/**/dist/server/
 sites/**/dist/snapshot.json
 sites/**/node_modules/
+# Independent source repository managed and versioned by Sites.
+/sites/reel-portal/
 # Generated preview artwork stays local; prompts and provenance are versioned.
 content/idea-a-video/assets/*.png
