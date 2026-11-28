@@ -11,9 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from marketing.config import AppError
-from marketing.portal_worker import (MUSIC_PATH, SOURCE_FILES, ProductionIssue, Worker, clean_environment, codex_command,
+from marketing.portal_worker import (MUSIC_PATH, NARRATOR_PROFILE, SOURCE_FILES, ProductionIssue, Worker, brief_fingerprint, clean_environment, codex_command,
                                      execution_blocker, prepare_workspace, read_status, record_environment_blocker,
-                                     production_policy, requested_duration, resume, safe_target, start, validate_output)
+                                     narration_request, production_policy, requested_duration, resume, safe_target, start, validate_output)
 from marketing.store import file_digest, write_json
 
 
@@ -277,6 +277,256 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertEqual((workspace / 'references/pin.jpg').read_bytes(), b'reference-only-image')
         with self.assertRaisesRegex(AppError, 'Ya existe'):
             prepare_workspace(project, snapshot, workspace, 'run123')
+
+    def test_narrator_selection_needs_no_upload_and_is_part_of_fingerprint(self):
+        for files in ([], [{'path': 'material/client.mp4'}]):
+            policy = production_policy({'voice_mode': 'narrator_lito', 'brief': 'Narración breve'}, files)
+            self.assertEqual(policy['voice_mode'], 'narrator')
+            self.assertEqual(policy['mode'], 'local_narrator')
+        auto = {'voice_mode': 'auto', 'brief': 'Un reel visual'}
+        narrator = dict(auto, voice_mode='narrator_lito')
+        self.assertNotEqual(brief_fingerprint(auto), brief_fingerprint(narrator))
+        self.assertEqual(brief_fingerprint(dict(auto, input_fingerprint='untrusted')), brief_fingerprint(auto))
+        with self.assertRaises(ProductionIssue):
+            production_policy({'voice_mode': 'arbitrary_model'})
+
+    def narrator_request_fixture(self, workspace):
+        from marketing.narrator import request_digest, validate_request
+        request = validate_request({'profile_id': NARRATOR_PROFILE, 'blocks': [
+            {'id': 'b01', 'text': 'Un agente recibe el objetivo y organiza las tareas para producir el resultado.'}]})
+        (workspace / 'output').mkdir(parents=True, exist_ok=True)
+        write_json(workspace / 'output/narration-request.json', request)
+        (workspace / 'output/guion.txt').write_text(request['blocks'][0]['text'], encoding='utf-8')
+        return request, request_digest(request)
+
+    def narrator_audio_fixture(self, workspace):
+        _, request_sha = narration_request(workspace)
+        audio = workspace / 'material/narrator.wav'
+        audio.parent.mkdir(exist_ok=True)
+        audio.write_bytes(b'fixture local narrator, not real audio')
+        metadata = {'audio_path': 'material/narrator.wav', 'manifest_path': 'material/narrator.json',
+                    'profile_id': NARRATOR_PROFILE, 'request_sha256': request_sha, 'audio_sha256': file_digest(audio)}
+        write_json(workspace / 'material/narrator.json', dict(metadata, status='complete', duration_seconds=5.0))
+        metadata['manifest_sha256'] = file_digest(workspace / 'material/narrator.json')
+        return metadata
+
+    def test_narration_request_rejects_paths_extra_fields_oversize_and_script_mismatch(self):
+        workspace = self.root / 'request'
+        valid, _ = self.narrator_request_fixture(workspace)
+        cases = [dict(valid, model_path='PRIVATE'), dict(valid, profile_id='other'),
+                 {'profile_id': NARRATOR_PROFILE, 'blocks': [{'id': '../outside', 'text': 'Texto'}]},
+                 {'profile_id': NARRATOR_PROFILE, 'blocks': [{'id': 'b01', 'text': 'palabra ' * 46}]}]
+        for request in cases:
+            with self.subTest(request=request):
+                write_json(workspace / 'output/narration-request.json', request)
+                with self.assertRaises(ProductionIssue) as caught:
+                    narration_request(workspace)
+                self.assertEqual(caught.exception.code, 'narrator_invalid_request')
+                self.assertNotIn('PRIVATE', str(caught.exception))
+        write_json(workspace / 'output/narration-request.json', valid)
+        (workspace / 'output/guion.txt').write_text('Otro texto distinto de los bloques.', encoding='utf-8')
+        with self.assertRaises(ProductionIssue):
+            narration_request(workspace)
+
+    def test_narrator_validation_requires_real_bundle_exact_voice_and_matching_qa(self):
+        workspace, qa, runner = self.valid_output()
+        self.narrator_request_fixture(workspace)
+        metadata = self.narrator_audio_fixture(workspace)
+        brief = {'voice_mode': 'narrator_lito', 'files': [], 'narration': metadata}
+        brief['input_fingerprint'] = brief_fingerprint(brief)
+        write_json(workspace / 'brief.json', brief)
+        qa.update(voice_mode='narrator', clean_voice_path='material/narrator.wav', input_fingerprint=brief['input_fingerprint'],
+                  narration={key: metadata[key] for key in ('profile_id', 'request_sha256', 'audio_sha256')})
+        write_json(workspace / 'output/QA.json', qa)
+        _, verification = validate_output(workspace, runner)
+        self.assertEqual(verification['voice_mode'], 'narrator')
+        for changes in ({'voice_mode': 'none'}, {'clean_voice_path': 'voice.wav'}, {'ducking_applied': False},
+                        {'narration': dict(qa['narration'], request_sha256='forged')}):
+            with self.subTest(changes=changes):
+                write_json(workspace / 'output/QA.json', dict(qa, **changes))
+                with self.assertRaises(AppError):
+                    validate_output(workspace, runner)
+        write_json(workspace / 'output/QA.json', qa)
+        (workspace / 'material/narrator.wav').write_bytes(b'changed voice')
+        with self.assertRaisesRegex(AppError, 'cambiaron'):
+            validate_output(workspace, runner)
+
+    def test_narrator_export_must_not_cut_shorter_than_generated_voice(self):
+        workspace, qa, runner = self.valid_output()
+        self.narrator_request_fixture(workspace)
+        metadata = self.narrator_audio_fixture(workspace)
+        manifest_path = workspace / 'material/narrator.json'
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest['duration_seconds'] = 20
+        write_json(manifest_path, manifest)
+        metadata['manifest_sha256'] = file_digest(manifest_path)
+        brief = {'voice_mode': 'narrator_lito', 'files': [], 'narration': metadata, 'requested_duration_seconds': 15}
+        brief['input_fingerprint'] = brief_fingerprint(brief)
+        write_json(workspace / 'brief.json', brief)
+        qa.update(voice_mode='narrator', clean_voice_path='material/narrator.wav', input_fingerprint=brief['input_fingerprint'],
+                  duration_reason='Solicitud de quince segundos',
+                  narration={key: metadata[key] for key in ('profile_id', 'request_sha256', 'audio_sha256')})
+        write_json(workspace / 'output/QA.json', qa)
+        def short_export(command, **kwargs):
+            result = runner(command, **kwargs)
+            if command[0] == 'ffprobe':
+                probe = json.loads(result.stdout)
+                probe['format']['duration'] = '15'
+                result.stdout = json.dumps(probe)
+            return result
+        with self.assertRaises(ProductionIssue) as caught:
+            validate_output(workspace, short_export)
+        self.assertEqual(caught.exception.code, 'narrator_duration_mismatch')
+
+    def narrator_worker_fixture(self, *, change_at=None, second_status='ready', generation_error=None):
+        for relative in SOURCE_FILES:
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{}', encoding='utf-8')
+        music = self.root / MUSIC_PATH
+        music.parent.mkdir(parents=True)
+        music.write_bytes(b'music fixture')
+        write_json(self.root / 'config/video-style.json', {'music': {'source_sha256': file_digest(music)}})
+        state = {'id': 'job123', 'state': 'received', 'revision': 1, 'voice_mode': 'narrator_lito',
+                 'title': 'Agentes', 'brief': 'Reel breve', 'script': '', 'references': []}
+        events = []
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root))
+        def call(path, body):
+            if path.endswith('/claim'):
+                state.update(state='producing', revision=2, run_id=body['runId'])
+                return {'job': dict(state)}
+            if path.endswith('/production-error'):
+                state['state'] = 'needs_attention'
+                events.append('error')
+            return {'ok': True}
+        def pull(job):
+            snapshot = self.root / 'snapshot.json'
+            write_json(snapshot, {'job': dict(state), 'local_files': []})
+            return {'snapshot': str(snapshot)}
+        def send_script(job, path):
+            events.append('script')
+            state.update(state='script_approved', revision=3, script=path.read_text(encoding='utf-8'))
+            if change_at == 'before_delivery':
+                state['voice_mode'] = 'auto'
+            return {'script_revision': 1}
+        def send_reel(job, path, revision):
+            events.append('reel')
+            state['state'] = 'delivered'
+            return {'state': 'delivered'}
+        portal.call, portal.pull, portal.get = call, pull, lambda job: {'job': dict(state)}
+        portal.script, portal.reel = send_script, send_reel
+        def execute(command, workspace, log_path, should_stop):
+            log_path.write_text('fixture execution', encoding='utf-8')
+            brief = json.loads((workspace / 'brief.json').read_text(encoding='utf-8'))
+            if brief['narration_stage'] == 'planning':
+                events.append('planning')
+                self.narrator_request_fixture(workspace)
+                write_json(workspace / 'result.json', {'status': 'needs_narration', 'summary': 'Literal script ready'})
+                if change_at == 'before_tts':
+                    state['revision'] += 1
+            else:
+                events.append('render')
+                self.assertEqual(brief['input_fingerprint'], brief_fingerprint(brief))
+                (workspace / 'output/reel.mp4').write_bytes(b'fixture export')
+                write_json(workspace / 'result.json', {'status': second_status, 'summary': 'Render result'})
+                if change_at == 'before_upload':
+                    state['brief'] = 'Changed brief'
+                if change_at == 'script':
+                    (workspace / 'output/guion.txt').write_text('Un texto diferente del que fue narrado.', encoding='utf-8')
+                if change_at == 'fingerprint':
+                    brief['voice_mode'] = 'auto'
+                    brief['input_fingerprint'] = brief_fingerprint(brief)
+                    write_json(workspace / 'brief.json', brief)
+        def narrate(root, workspace, should_stop=None):
+            events.append('narrate')
+            receipt = json.loads((self.root / 'runtime/portal/receipts/job123.json').read_text())
+            self.assertEqual(receipt['stage'], 'narration_pending')
+            if generation_error:
+                raise generation_error
+            metadata = self.narrator_audio_fixture(workspace)
+            if change_at == 'after_tts':
+                state['script'] = 'Guion cambiado durante la locución.'
+            return metadata
+        def validate(workspace):
+            events.append('validate')
+            return {'guion.txt': workspace / 'output/guion.txt', 'reel.mp4': workspace / 'output/reel.mp4'}, {'video_sha256': 'fixture'}
+        return Worker(portal=portal, executor=execute, validator=validate, narrator=narrate), state, events
+
+    def run_narrator_fixture(self, worker, state):
+        with patch('marketing.portal_worker.find_codex', return_value='codex.exe'), \
+                patch('marketing.portal_worker.activity', return_value=__import__('contextlib').nullcontext()):
+            return worker.process_one(dict(state))
+
+    def test_narrator_pipeline_runs_two_model_stages_and_one_local_generation(self):
+        worker, state, events = self.narrator_worker_fixture()
+        result = self.run_narrator_fixture(worker, state)
+        self.assertEqual(result['state'], 'delivered')
+        self.assertEqual(events, ['planning', 'narrate', 'render', 'validate', 'script', 'reel'])
+        receipt = json.loads(worker.receipt_path('job123').read_text())
+        self.assertNotEqual(receipt['planning_fingerprint'], receipt['input_fingerprint'])
+        workspace = self.root / 'runtime/portal/workspaces/job123'
+        self.assertTrue((workspace / 'planning-result.json').is_file())
+        self.assertTrue((self.root / 'runtime/portal/receipts/job123.planning.codex.log').is_file())
+        self.assertTrue((workspace / 'config/narrator-profile.json').is_file())
+        self.assertFalse((workspace / 'runtime').exists())
+        self.assertEqual(worker.process_one(dict(state))['state'], 'skipped')
+        self.assertEqual(events.count('narrate'), 1)
+
+    def test_narrator_guards_job_changes_before_after_tts_and_before_delivery(self):
+        original_root = self.root
+        for stage in ('before_tts', 'after_tts', 'before_upload', 'before_delivery'):
+            with self.subTest(stage=stage):
+                self.root = original_root / stage
+                worker, state, events = self.narrator_worker_fixture(change_at=stage)
+                self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+                self.assertNotIn('reel', events)
+                self.assertEqual(events.count('narrate'), 0 if stage == 'before_tts' else 1)
+                receipt = json.loads(worker.receipt_path('job123').read_text())
+                self.assertEqual(receipt['error_code'], 'request_changed')
+        self.root = original_root
+
+    def test_narrator_render_cannot_change_script_or_forge_brief_fingerprint(self):
+        original_root = self.root
+        for change in ('script', 'fingerprint'):
+            with self.subTest(change=change):
+                self.root = original_root / change
+                worker, state, events = self.narrator_worker_fixture(change_at=change)
+                self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+                self.assertNotIn('validate', events)
+                self.assertNotIn('reel', events)
+        self.root = original_root
+
+    def test_second_narration_request_is_rejected_without_generation_loop(self):
+        worker, state, events = self.narrator_worker_fixture(second_status='needs_narration')
+        self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+        self.assertEqual(events.count('narrate'), 1)
+        self.assertNotIn('validate', events)
+        self.assertEqual(json.loads(worker.receipt_path('job123').read_text())['error_code'], 'narrator_repeat_forbidden')
+
+    def test_second_narrator_stage_needs_material_never_delivers(self):
+        worker, state, events = self.narrator_worker_fixture(second_status='needs_material')
+        self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+        self.assertEqual(events.count('narrate'), 1)
+        self.assertNotIn('validate', events)
+        self.assertNotIn('reel', events)
+
+    def test_narrator_unavailable_and_uncertain_failures_are_safe_and_never_retried(self):
+        original_root = self.root
+        for code in ('narrator_unavailable', 'generation_uncertain'):
+            with self.subTest(code=code):
+                self.root = original_root / code
+                error = AppError('PRIVATE_TOKEN_MODEL_PATH')
+                error.code = code
+                worker, state, events = self.narrator_worker_fixture(generation_error=error)
+                self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+                self.assertNotIn('render', events)
+                receipt = json.loads(worker.receipt_path('job123').read_text())
+                self.assertNotIn('PRIVATE', json.dumps(receipt))
+                self.assertIn('locutor' if code == 'narrator_unavailable' else 'sin confirmar', receipt['message'])
+                candidate = dict(state, state='received')
+                self.assertEqual(worker.process_one(candidate)['state'], 'skipped')
+                self.assertEqual(events.count('narrate'), 1)
+        self.root = original_root
 
     def fake_portal(self, claim_error=False):
         calls = []

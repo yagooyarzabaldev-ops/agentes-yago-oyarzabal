@@ -143,7 +143,12 @@ class Portal:
     def script(self, job_id, path):
         job = self.get(job_id)['job']
         text = Path(path).read_text(encoding='utf-8-sig').strip()
-        if job['script'] == text:
+        # A retry retains its script but claim moves it back to producing. In that
+        # state the same text still needs the server transition before reel upload.
+        approved = (job.get('script_revision', 0) > 0
+                    and job.get('approved_script_revision') == job.get('script_revision'))
+        compatible = job.get('state') in ('script_approved', 'reel_review', 'reel_changes', 'delivered')
+        if job['script'] == text and approved and compatible:
             return {'id': job_id, 'state': job['state'], 'script_revision': job['script_revision'], 'unchanged': True}
         result = self.call(f'/jobs/{validate_id(job_id)}/script', {'revision': job['revision'], 'script': text})
         return {k: result['job'][k] for k in ('id', 'state', 'script_revision')}

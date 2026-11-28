@@ -135,7 +135,7 @@ def record_environment_blocker(root, job_id):
 
 
 SOURCE_FILES = (
-    'config/video-style.json', 'config/brand-guidelines.json', 'config/portal-policy.json',
+    'config/video-style.json', 'config/brand-guidelines.json', 'config/portal-policy.json', 'config/narrator-profile.json',
     'production/COORDINACION-EDITORIAL.md', 'production/ESTILO-Y-FLUJO.md',
     'production/baseline.json', 'production/baseline-params.json', 'production/music-default.json',
     'agents/02-guionista.md', 'agents/04-director-visual.md', 'agents/05-voz.md',
@@ -145,6 +145,7 @@ SOURCE_FILES = (
 SOURCE_DIRECTORIES = ('scripts/reel_oficina', 'scripts/musica_opciones')
 SOURCE_EXTENSIONS = {'.py', '.js', '.mjs', '.html', '.md', '.json', '.css'}
 MUSIC_PATH = 'content/material/music/yago-chatgpt.mp3'
+NARRATOR_PROFILE = 'lito-acosta-narrator-v15'
 
 RESULT_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
@@ -152,6 +153,8 @@ RESULT_SCHEMA = {
                    'summary': {'type': 'string'}},
     'required': ['status', 'summary'],
 }
+NARRATION_SCHEMA = {**RESULT_SCHEMA, 'properties': {**RESULT_SCHEMA['properties'],
+                    'status': {'type': 'string', 'enum': ['needs_narration', 'needs_material']}}}
 
 WORK_INSTRUCTIONS = """# Producción de un pedido del portal
 
@@ -171,6 +174,23 @@ el track propio de Yago. Los enlaces Pinterest son referencias estéticas; un en
 otorga derechos de reutilización. Si falta un recurso realmente necesario para el modo de
 producción indicado, informá la dependencia exacta como needs_material. No inventes escuchas.
 
+Si production_policy.voice_mode es narrator, se eligió expresamente la voz sintética de locutor
+del homenaje Lito V15; no es una imitación de la voz de Lito ni exige que el cliente suba voz.
+En narration_stage:planning, trabajá SOLO en el guion literal: output/guion.txt y
+output/narration-request.json {"profile_id":"lito-acosta-narrator-v15","blocks":[{"id":"b01","text":"texto literal"}]}.
+IDs únicos con letras/números/guion/guion bajo, máximo 48 caracteres. Solo esas claves.
+Máximo 45 palabras por bloque, 300 palabras y 6000 caracteres en total. El texto del guion
+debe coincidir con los bloques concatenados (solo pueden variar espacios/saltos de línea).
+Con duración explícita reservá pausas y estimá como máximo unas dos palabras por segundo;
+para 15 segundos, un relato breve y sobrio. No aceleres voz para hacerlo entrar.
+Conservá intención y hechos del guion manual. Finalizá needs_narration; no generes voz ni MP4
+en esta fase. El host genera la voz con un perfil fijo fuera del sandbox, sin claves ni API.
+En narration_stage:render, la voz autorizada es material/narrator.wav, con tiempos en
+material/narrator.json y huellas en brief.narration. Conservá exactamente el guion y esos
+archivos. Usá su duración medida, respetá requested_duration_seconds y no cortes palabras.
+Si la voz no entra, informá needs_material explicando la duración; no vuelvas a pedir TTS,
+no sustituyas la voz, no inventes una pista muda y no recortes palabras para cerrar el reel.
+
 Armá un reel real, no un plan: conservación de voz/acento/sentido, mínimo 10 originales
 distintos, imágenes vinculadas a la frase y movimiento visible. La duración base es 60–75 s;
 si el contenido requiere otro tiempo dentro de 20–180 s, justificá duration_reason.
@@ -180,7 +200,7 @@ Esta excepción por pedido no cambia el perfil global. requestedScript contiene 
 manual vigente, si existe: conservá su intención, hechos y vocabulario al adaptar el montaje.
 El layout y cámara se adaptan al material de la persona. Si production_policy.voice_mode es
 source, conservá la voz de los archivos aportados, acento y sentido; no suplantes su voz por
-la de Yago, no aceleres ni clones voces. Si pide narración explícitamente y no la aporta,
+la de Yago, no aceleres ni clones voces. Si voice_mode es source y pide narración sin aportarla,
 informá esa dependencia; no cambies silenciosamente a un reel sin voz.
 Si production_policy.mode es visual_text_music, producí con imágenes, textos y música:
 la ausencia de voz o de cámara NO bloquea el pedido. No crear una pista muda como voz limpia,
@@ -212,8 +232,9 @@ QA.json debe tener:
  "images":[{"path":"ruta relativa del original", "sha256":"huella real"}],
  "music_source_sha256":"huella de la música original",
  "music_start_seconds":0, "music_looped":false,
- "voice_mode":"source o none", "ducking_applied":true o false,
- "clean_voice_path":"ruta relativa solo si voice_mode es source; null si none",
+ "voice_mode":"source, narrator o none", "ducking_applied":true o false,
+ "clean_voice_path":"ruta relativa si source; material/narrator.wav si narrator; null si none",
+ "narration":{"profile_id":"solo narrator: el perfil fijo", "request_sha256":"huella del pedido de voz", "audio_sha256":"huella de la voz"},
  "picture_without_music_path":"ruta relativa",
  "visual_mode":"recreation o real_capture",
  "recreation_label":"Recreación visual si recreation",
@@ -307,11 +328,20 @@ def production_policy(job, files=()):
     voice_material = any(isinstance(item, dict) and Path(str(item.get('path') or '')).suffix.lower() in extensions for item in files)
     capture_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito)|no\s+hace\s+falta)\s+(?:una?\s+)?(?:captura|grabaci[oó]n|evidencia\s+real)\b', '', text)
     real_capture = bool(re.search(r'\bcaptura(?:s)?(?:\s+(?:real|de\s+pantalla))?\b|\bgrabaci[oó]n\s+(?:real|de\s+(?:pantalla|la\s+oficina|los\s+agentes))\b|\bevidencia\s+real\b|\bactividad\s+real\b|\btrabajando\s+de\s+verdad\b', capture_text))
-    mode = 'preserve_source_voice' if voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
-    return {'version': 1, 'mode': mode, 'voice_mode': 'source' if voice_material or voice_requested else 'none',
+    selection = job.get('voice_mode') or 'auto'
+    if selection not in ('auto', 'narrator_lito'):
+        raise ProductionIssue('voice_mode_invalid', 'La opción de voz del pedido no es válida.')
+    narrator = selection == 'narrator_lito'
+    mode = 'local_narrator' if narrator else 'preserve_source_voice' if voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
+    return {'version': 2, 'mode': mode, 'voice_mode': 'narrator' if narrator else 'source' if voice_material or voice_requested else 'none',
             'voice_requested': voice_requested, 'voice_material_present': voice_material,
             'real_capture_required': real_capture, 'default_visual_mode': 'real_capture' if real_capture else 'recreation',
             'recreation_label': 'Recreación visual'}
+
+
+def brief_fingerprint(brief):
+    return hashlib.sha256(json.dumps({key: value for key, value in brief.items() if key != 'input_fingerprint'},
+                                     ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def prepare_workspace(root, snapshot, workspace, run_id):
@@ -322,6 +352,8 @@ def prepare_workspace(root, snapshot, workspace, run_id):
     for relative in SOURCE_FILES:
         source = safe_target(root, relative)
         if not source.is_file():
+            if relative == 'config/narrator-profile.json':
+                continue  # Optional for legacy requests; narrator preflight validates availability.
             raise AppError(f'Falta una fuente de producción: {relative}')
         target = safe_target(workspace, relative)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -373,13 +405,17 @@ def prepare_workspace(root, snapshot, workspace, run_id):
     shutil.copyfile(music, target)
     job = snapshot['job']
     brief = {key: job.get(key) for key in ('id', 'title', 'brief', 'references')}
+    brief['voice_mode'] = job.get('voice_mode') or 'auto'
     brief['requestedScript'] = str(job.get('script') or '')
     brief['requested_duration_seconds'] = requested_duration(job)
     brief.update(files=files, reference_images=reference_images, run_id=run_id, policy='one_per_account_per_day_without_human_approval')
     brief['production_policy'] = production_policy(brief, files)
-    brief['input_fingerprint'] = hashlib.sha256(json.dumps(brief, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    narrator = brief['production_policy']['voice_mode'] == 'narrator'
+    if narrator:
+        brief['narration_stage'] = 'planning'
+    brief['input_fingerprint'] = brief_fingerprint(brief)
     write_json(workspace / 'brief.json', brief)
-    write_json(workspace / 'result-schema.json', RESULT_SCHEMA)
+    write_json(workspace / 'result-schema.json', NARRATION_SCHEMA if narrator else RESULT_SCHEMA)
     (workspace / 'AGENTS.md').write_text(WORK_INSTRUCTIONS, encoding='utf-8')
     (workspace / 'output').mkdir()
     return brief
@@ -437,6 +473,73 @@ def load_json(path, max_bytes=250000):
     return result
 
 
+def narrator_issue(error):
+    code = getattr(error, 'code', 'generation_failed')
+    messages = {
+        'invalid_request': 'El guion de locutor no cumple el formato o los límites de texto. No se generó una voz alternativa.',
+        'narrator_unavailable': 'La voz de locutor no está disponible: el equipo debe revisar la configuración, el modelo y la referencia local del perfil Lito V15.',
+        'generation_uncertain': 'La generación de voz quedó sin confirmar. El equipo debe revisar el intento local antes de repetirlo.',
+        'generation_cancelled': 'La generación de voz fue detenida. No se reintentará automáticamente.',
+        'output_invalid': 'La voz generada no pasó la comprobación local. No se entregó una voz alternativa.',
+        'generation_failed': 'La generación local de la voz de locutor falló. El equipo debe revisar el intento; no se usará otra identidad.',
+    }
+    if not isinstance(code, str) or code not in messages:
+        code = 'generation_failed'
+    return ProductionIssue('narrator_' + code.removeprefix('narrator_'), messages[code])
+
+
+def generate_local_narration(root, workspace, should_stop=None):
+    try:
+        from .narrator import generate_narration
+        return generate_narration(root, workspace, should_stop=should_stop)
+    except ImportError:
+        raise ProductionIssue('narrator_unavailable', 'La voz de locutor no está disponible: falta el componente local del perfil Lito V15.') from None
+    except Exception as error:
+        raise narrator_issue(error) from None
+
+
+def narration_request(workspace):
+    """Validate only bounded literal text; never let a generated request select paths or a model."""
+    try:
+        from .narrator import request_digest, validate_request
+        request = validate_request(load_json(safe_target(workspace, 'output/narration-request.json'), max_bytes=100000))
+        if request['profile_id'] != NARRATOR_PROFILE:
+            raise ValueError('Unexpected narrator profile')
+        script_path = safe_target(workspace, 'output/guion.txt')
+        if not script_path.is_file() or script_path.stat().st_size > 30000:
+            raise ValueError('Invalid script')
+        script = ' '.join(script_path.read_text(encoding='utf-8-sig').split())
+        if script != ' '.join(block['text'] for block in request['blocks']):
+            raise ValueError('Script/request mismatch')
+        return request, request_digest(request)
+    except ImportError:
+        raise ProductionIssue('narrator_unavailable', 'La voz de locutor no está disponible: falta el componente local del perfil Lito V15.') from None
+    except Exception:
+        raise ProductionIssue('narrator_invalid_request', 'El guion literal y los bloques de locución no coinciden o superan los límites permitidos.') from None
+
+
+def validate_narration_bundle(workspace, metadata):
+    """Verify against the host receipt when called by Worker, not merely generated QA claims."""
+    if (not isinstance(metadata, dict) or metadata.get('profile_id') != NARRATOR_PROFILE
+            or metadata.get('audio_path') != 'material/narrator.wav'
+            or metadata.get('manifest_path') != 'material/narrator.json'):
+        raise ProductionIssue('narrator_output_invalid', 'La procedencia de la voz no corresponde al perfil de locutor seleccionado.')
+    _, request_sha = narration_request(workspace)
+    audio = safe_target(workspace, 'material/narrator.wav')
+    manifest_path = safe_target(workspace, 'material/narrator.json')
+    manifest = load_json(manifest_path)
+    if (metadata.get('request_sha256') != request_sha or not audio.is_file() or not audio.stat().st_size
+            or metadata.get('audio_sha256') != file_digest(audio)
+            or metadata.get('manifest_sha256') != file_digest(manifest_path)
+            or manifest.get('status') != 'complete'
+            or any(manifest.get(key) != metadata.get(key) for key in ('profile_id', 'request_sha256', 'audio_sha256'))):
+        raise ProductionIssue('narrator_output_invalid', 'El guion, la voz o su procedencia cambiaron después de generar la locución.')
+    duration = manifest.get('duration_seconds')
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 < duration <= 600:
+        raise ProductionIssue('narrator_output_invalid', 'La locución no tiene una duración verificada válida.')
+    return metadata
+
+
 def validate_output(workspace, runner=subprocess.run):
     workspace = Path(workspace).resolve()
     log_path = workspace.parent.parent / 'receipts' / (workspace.name + '.codex.log')
@@ -472,8 +575,14 @@ def validate_output(workspace, runner=subprocess.run):
         raise AppError('El pedido solicita voz, pero falta una fuente de voz aportada para producirla sin suplantaciones.')
     if voice_mode == 'none' and (qa.get('clean_voice_path') not in (None, '') or qa.get('ducking_applied') is not False):
         raise AppError('Un reel sin voz debe declarar fuente de voz vacía y ausencia de sidechain; no sirve una pista muda ficticia.')
-    if voice_mode == 'source' and qa.get('ducking_applied') is not True:
+    if voice_mode in ('source', 'narrator') and qa.get('ducking_applied') is not True:
         raise AppError('La mezcla con voz debe conservar el sidechain gobernado por esa voz.')
+    if voice_mode == 'narrator':
+        narration = validate_narration_bundle(workspace, brief.get('narration'))
+        if qa.get('clean_voice_path') != 'material/narrator.wav':
+            raise AppError('La voz limpia debe ser exactamente la locución local autorizada.')
+        if qa.get('narration') != {key: narration[key] for key in ('profile_id', 'request_sha256', 'audio_sha256')}:
+            raise AppError('La revisión no acredita las huellas del perfil y del guion de locutor.')
     visual_mode = qa.get('visual_mode')
     if visual_mode not in ('recreation', 'real_capture'):
         raise AppError('El reporte debe distinguir recreación ilustrada de captura real.')
@@ -525,7 +634,7 @@ def validate_output(workspace, runner=subprocess.run):
     music = safe_target(workspace, MUSIC_PATH)
     if qa.get('music_source_sha256') != file_digest(music) or qa.get('music_start_seconds') != 0 or qa.get('music_looped') is not False:
         raise AppError('La procedencia musical no conserva el track continuo desde cero.')
-    for key in (('clean_voice_path', 'picture_without_music_path') if voice_mode == 'source' else ('picture_without_music_path',)):
+    for key in (('clean_voice_path', 'picture_without_music_path') if voice_mode in ('source', 'narrator') else ('picture_without_music_path',)):
         path = safe_target(workspace, qa.get(key, ''))
         if not path.is_file() or path.stat().st_size == 0:
             raise AppError('Faltan las fuentes separadas requeridas por el modo de producción.')
@@ -557,6 +666,10 @@ def validate_output(workspace, runner=subprocess.run):
         target = requested_duration({'requested_duration_seconds': requested})
         if abs(duration - target) > max(1.0, target * .05):
             raise AppError('La duración del reel no respeta el tiempo solicitado en este pedido.')
+    if voice_mode == 'narrator':
+        narration_duration = load_json(safe_target(workspace, 'material/narrator.json'))['duration_seconds']
+        if duration + .1 < narration_duration:
+            raise ProductionIssue('narrator_duration_mismatch', 'La voz de locutor dura más que el reel: no se pueden recortar palabras para respetar la duración solicitada.')
     decode = runner(['ffmpeg', '-hide_banner', '-v', 'error', '-xerror', '-i', str(paths['reel.mp4']), '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], capture_output=True, text=True, timeout=600)
     if decode.returncode:
         raise AppError('La decodificación completa del reel falló.')
@@ -572,13 +685,14 @@ def validate_output(workspace, runner=subprocess.run):
 
 
 class Worker:
-    def __init__(self, portal=None, root=None, executor=run_codex, validator=validate_output):
+    def __init__(self, portal=None, root=None, executor=run_codex, validator=validate_output, narrator=generate_local_narration):
         self.portal = portal or Portal(root=root)
         self.root = self.portal.config.root
         self.runtime = self.root / 'runtime' / 'portal'
         self.public_office = PublicOfficeRelay(self.root)
         self.executor = executor
         self.validator = validator
+        self.narrator = narrator
         self.run_id = uuid.uuid4().hex
         self.current_job = None
         self.production_run = None
@@ -670,6 +784,82 @@ class Worker:
         write_json(self.runtime / 'worker-blocker.json', self.blocker)
         self.show_blocked()
 
+    def guard_narrator_job(self, expected, *, uploaded_script=None):
+        if self.requested_stop():
+            raise ProductionIssue('narrator_generation_cancelled', 'La producción de locutor fue detenida por el operador.')
+        current = self.portal.get(expected['id'])['job']
+        expected_state = 'producing' if uploaded_script is None else 'script_approved'
+        keys = ('id', 'title', 'brief', 'references', 'requested_duration_seconds')
+        changed = any(current.get(key) != expected.get(key) for key in keys)
+        changed = changed or (current.get('voice_mode') or 'auto') != 'narrator_lito'
+        if uploaded_script is None:
+            changed = changed or current.get('revision') != expected.get('revision') or current.get('script') != expected.get('script')
+        else:
+            changed = changed or str(current.get('script') or '').strip() != uploaded_script.strip()
+        if changed or current.get('run_id') != self.production_run or current.get('state') != expected_state:
+            raise ProductionIssue('request_changed', 'El pedido cambió durante la producción de locutor. La entrega quedó detenida para conservar el guion y la voz correctos.')
+        return current
+
+    def narrate_and_render(self, executable, workspace, snapshot, receipt, receipt_path, log_path):
+        result = load_json(safe_target(workspace, 'result.json'))
+        if result.get('status') == 'needs_material':
+            raise needs_material_issue(result.get('summary'), log_path)
+        if result.get('status') != 'needs_narration':
+            raise ProductionIssue('narrator_planning_invalid', 'La primera etapa debe preparar el guion literal antes de generar la voz de locutor.')
+        _, request_sha = narration_request(workspace)
+        brief = load_json(safe_target(workspace, 'brief.json'))
+        if brief_fingerprint(brief) != receipt['planning_fingerprint']:
+            raise ProductionIssue('request_changed', 'Los insumos de la locución cambiaron durante la preparación del guion.')
+        self.guard_narrator_job(snapshot['job'])
+        planning_result = safe_target(workspace, 'planning-result.json')
+        planning_log = log_path.with_name(snapshot['job']['id'] + '.planning.codex.log')
+        if planning_result.exists() or planning_log.exists():
+            raise ProductionIssue('narrator_generation_uncertain', 'Ya existe un intento de planificación de voz. No se repetirá automáticamente.')
+        safe_target(workspace, 'result.json').replace(planning_result)
+        if log_path.is_file():
+            log_path.replace(planning_log)
+        receipt.update(stage='narration_pending', narration_request_sha256=request_sha)
+        write_json(receipt_path, receipt)
+        self.transition('busy', 'generating', 'Generando la voz de locutor con el perfil local seleccionado.')
+        with activity(self.root, '05-voz', 'Generación local de locutor del portal', job_id=snapshot['job']['id'], source='local_command'):
+            try:
+                generated = self.narrator(self.root, workspace, should_stop=self.requested_stop)
+            except ProductionIssue:
+                raise
+            except Exception as error:
+                raise narrator_issue(error) from None
+        self.guard_narrator_job(snapshot['job'])
+        if not isinstance(generated, dict) or generated.get('request_sha256') != request_sha:
+            raise ProductionIssue('narrator_output_invalid', 'La voz generada no corresponde al guion literal preparado para este pedido.')
+        metadata = {key: generated.get(key) for key in ('audio_path', 'manifest_path', 'profile_id', 'request_sha256', 'audio_sha256')}
+        metadata['manifest_sha256'] = file_digest(safe_target(workspace, 'material/narrator.json'))
+        validate_narration_bundle(workspace, metadata)
+        brief.update(narration=metadata, narration_stage='render')
+        brief['input_fingerprint'] = brief_fingerprint(brief)
+        write_json(workspace / 'brief.json', brief)
+        write_json(workspace / 'result-schema.json', RESULT_SCHEMA)
+        receipt.update(stage='narration_complete', narration=dict(metadata), input_fingerprint=brief['input_fingerprint'])
+        write_json(receipt_path, receipt)
+        self.transition('busy', 'generating', 'Montando el reel con la voz de locutor ya generada.')
+        with activity(self.root, '09-montaje', 'Montaje de reel con locutor del portal', job_id=snapshot['job']['id'], source='local_command'):
+            self.executor(codex_command(executable, workspace, workspace / 'result.json'), workspace, log_path, self.requested_stop)
+        # Exactly two model stages; a second needs_narration is never another TTS attempt.
+        result = load_json(safe_target(workspace, 'result.json'))
+        if result.get('status') == 'needs_narration':
+            raise ProductionIssue('narrator_repeat_forbidden', 'El montaje volvió a solicitar voz. Se detuvo para evitar una generación repetida o un cambio de guion.')
+        if result.get('status') == 'needs_material':
+            raise needs_material_issue(result.get('summary'), log_path)
+        if result.get('status') != 'ready':
+            raise ProductionIssue('result_invalid', 'El montaje con locutor terminó sin un resultado válido; no se habilitó la entrega.')
+        self.guard_narration_files(workspace, receipt)
+
+    @staticmethod
+    def guard_narration_files(workspace, receipt):
+        brief = load_json(safe_target(workspace, 'brief.json'))
+        if brief.get('input_fingerprint') != receipt['input_fingerprint'] or brief_fingerprint(brief) != receipt['input_fingerprint']:
+            raise ProductionIssue('request_changed', 'Los insumos del montaje cambiaron después de fijar la voz de locutor.')
+        validate_narration_bundle(workspace, receipt['narration'])
+
     def process_one(self, candidate):
         if self.environment_blocked():
             self.show_blocked()
@@ -713,13 +903,21 @@ class Worker:
             pulled = self.portal.pull(job_id)
             snapshot = load_json(pulled['snapshot'], max_bytes=2_000_000)
             workspace = self.runtime / 'workspaces' / job_id
-            prepare_workspace(self.root, snapshot, workspace, production_run)
+            brief = prepare_workspace(self.root, snapshot, workspace, production_run)
+            narrator_mode = snapshot['job'].get('voice_mode') == 'narrator_lito'
+            if narrator_mode:
+                receipt['planning_fingerprint'] = brief['input_fingerprint']
             receipt.update(state='running', workspace=str(workspace), started_at=now())
             write_json(receipt_path, receipt)
             self.transition('busy', 'generating')
-            with activity(self.root, '09-montaje', 'Producción de reel del portal', job_id=job_id, source='local_command'):
+            log_path = self.runtime / 'receipts' / (job_id + '.codex.log')
+            with activity(self.root, '02-guionista' if narrator_mode else '09-montaje',
+                          'Guion literal para locutor del portal' if narrator_mode else 'Producción de reel del portal',
+                          job_id=job_id, source='local_command'):
                 self.executor(codex_command(executable, workspace, workspace / 'result.json'), workspace,
-                              self.runtime / 'receipts' / (job_id + '.codex.log'), self.requested_stop)
+                              log_path, self.requested_stop)
+            if narrator_mode:
+                self.narrate_and_render(executable, workspace, snapshot, receipt, receipt_path, log_path)
             self.transition('busy', 'checking')
             with activity(self.root, '11-control-calidad', 'Verificación técnica de reel del portal', job_id=job_id, source='local_command'):
                 paths, verification = self.validator(workspace)
@@ -729,10 +927,16 @@ class Worker:
             current = self.portal.get(job_id)['job']
             if current.get('run_id') != production_run or current.get('state') != 'producing':
                 raise AppError('El pedido cambió durante la producción; la entrega quedó detenida.')
+            if narrator_mode:
+                self.guard_narrator_job(snapshot['job'])
+                self.guard_narration_files(workspace, receipt)
             self.transition('busy', 'uploading')
             script = self.portal.script(job_id, paths['guion.txt'])
             receipt.update(state='script_sent', script_revision=script['script_revision'])
             write_json(receipt_path, receipt)
+            if narrator_mode:
+                self.guard_narrator_job(snapshot['job'], uploaded_script=paths['guion.txt'].read_text(encoding='utf-8-sig'))
+                self.guard_narration_files(workspace, receipt)
             delivery = self.portal.reel(job_id, paths['reel.mp4'], script['script_revision'])
             if delivery.get('state') != 'delivered':
                 raise AppError('El portal no confirmó la entrega. Revisá el estado antes de repetir la carga.')

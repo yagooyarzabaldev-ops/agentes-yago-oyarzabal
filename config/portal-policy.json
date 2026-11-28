@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "scope": "Pedidos del portal de reels",
   "precedence": "Esta política específica del portal prevalece sobre los requisitos personales de voz, cámara y captura real de los contratos copiados. Las instrucciones explícitas del cliente se conservan.",
   "without_voice_material": {
@@ -16,6 +16,19 @@
     "clean_voice_required": true,
     "notes": "Conservar voz, acento y sentido de la persona. No reemplazar la voz por la de Yago ni clonar otra voz."
   },
+  "voice_selection": {
+    "default": "auto",
+    "options": ["auto", "narrator_lito"],
+    "narrator_lito": {
+      "mode": "local_narrator",
+      "voice_mode": "narrator",
+      "profile_id": "lito-acosta-narrator-v15",
+      "requires_uploaded_voice": false,
+      "clean_voice_path": "material/narrator.wav",
+      "ducking_applied": true,
+      "notes": "Selección expresa de la misma voz sintética de locutor del homenaje Lito V15, no de la voz de Lito. Primero guion literal, luego generación local en el host y montaje con esa voz. No cambiar identidad, acelerar, cortar palabras ni simular voz ante un fallo."
+    }
+  },
   "visuals": {
     "default": "labeled_recreation",
     "real_capture_required_only_when_explicitly_requested": true,
@@ -28,6 +41,6 @@
     "speed": 1,
     "loop": false,
     "add_after_picture_lock": true,
-    "sidechain": "Solo cuando existe una voz real que lo gobierna. Sin voz: pista continua, sin sidechain ficticio."
+    "sidechain": "Solo cuando existe una pista de voz (aportada o locutor local) que lo gobierna. Sin voz: pista continua, sin sidechain ficticio."
   }
 }

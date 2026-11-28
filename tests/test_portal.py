@@ -64,5 +64,39 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(result,folder/'safe-id.wav')
             self.assertEqual(result.read_bytes(),b'abc')
 
+    def test_unchanged_script_is_resent_when_retry_needs_server_transition(self):
+        text = 'Este guion conserva exactamente el texto de la locución autorizada.'
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'guion.txt'
+            script.write_text(text + '\n', encoding='utf-8')
+            portal = object.__new__(Portal)
+            for state, approved_revision in [('producing', 3), ('received', 3), ('script_approved', 2)]:
+                with self.subTest(state=state, approved_revision=approved_revision):
+                    job = {'id': 'job-test', 'state': state, 'script': text, 'revision': 7,
+                           'script_revision': 3, 'approved_script_revision': approved_revision}
+                    saved = {**job, 'state': 'script_approved', 'script_revision': 4,
+                             'approved_script_revision': 4, 'revision': 8}
+                    with patch.object(portal, 'get', return_value={'job': job}), \
+                            patch.object(portal, 'call', return_value={'job': saved}) as call:
+                        result = portal.script('job-test', script)
+                    call.assert_called_once_with('/jobs/job-test/script', {'revision': 7, 'script': text})
+                    self.assertEqual(result, {'id': 'job-test', 'state': 'script_approved', 'script_revision': 4})
+
+    def test_unchanged_approved_script_stays_idempotent_including_delivered_job(self):
+        text = 'Este guion aprobado no necesita una nueva revisión ni otra entrega.'
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'guion.txt'
+            script.write_text(text, encoding='utf-8')
+            portal = object.__new__(Portal)
+            for state in ('script_approved', 'reel_review', 'reel_changes', 'delivered'):
+                with self.subTest(state=state):
+                    job = {'id': 'job-test', 'state': state, 'script': text, 'revision': 7,
+                           'script_revision': 3, 'approved_script_revision': 3}
+                    with patch.object(portal, 'get', return_value={'job': job}), \
+                            patch.object(portal, 'call') as call:
+                        result = portal.script('job-test', script)
+                    call.assert_not_called()
+                    self.assertEqual(result, {'id': 'job-test', 'state': state, 'script_revision': 3, 'unchanged': True})
+
 
 if __name__=='__main__':unittest.main()
