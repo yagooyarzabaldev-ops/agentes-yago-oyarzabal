@@ -6,6 +6,8 @@ El cupo se consume al enviar un pedido válido, no al guardar un borrador. La re
 
 El frontend y backend del portal están en `sites/reel-portal/`, un repositorio independiente de Sites con versiones publicadas. El repositorio padre versiona el conector, el ejecutor, contratos y pruebas; excluye ese checkout para evitar un submódulo accidental y la configuración privada `.openai/hosting.json`. La conexión desplegada se conserva únicamente en `runtime/portal.private.json`.
 
+El límite de carga por archivo es **750 MB**, según la corrección de Yago del 28/11/2026. Se valida en el formulario, la API del portal y el control del MP4 final del ejecutor. Se conserva el máximo total de 2 GB de material por pedido y la carga en partes de 8 MB; los tamaños usan la misma base de 1024 bytes que el indicador del portal.
+
 `marketing.portal_worker` consulta pedidos enviados, reclama uno de forma atómica y ejecuta Codex local en serie. La PC y el proceso deben estar activos. No instala tareas programadas, no publica en redes y no envía mensajes. Usa la sesión local existente de Codex; no crea claves de API.
 
 ```powershell

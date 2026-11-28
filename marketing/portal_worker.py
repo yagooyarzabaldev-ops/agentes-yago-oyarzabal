@@ -603,8 +603,8 @@ def validate_output(workspace, runner=subprocess.run):
     for path in paths.values():
         if not path.is_file() or not path.stat().st_size:
             raise AppError(f'Falta una entrega obligatoria: {path.name}')
-    if paths['reel.mp4'].stat().st_size > 500 * 1024 * 1024:
-        raise AppError('El MP4 supera la capacidad por archivo del portal.')
+    if paths['reel.mp4'].stat().st_size > 750 * 1024 * 1024:
+        raise AppError('El MP4 supera el límite de 750 MB por archivo del portal.')
     sha = file_digest(paths['reel.mp4'])
     if qa.get('video_sha256') != sha:
         raise AppError('El video cambió después de su revisión.')
