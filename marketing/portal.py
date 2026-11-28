@@ -15,6 +15,8 @@ from pathlib import Path
 from .config import AppError, Config
 from .store import Store, file_digest, write_json
 from .portal_references import collect as collect_references
+from .production_request import collect_music
+from .delivery_review import stream_timing
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -130,8 +132,9 @@ class Portal:
         # Keep website approvals separate from the CLI plan's approval schema.
         # Never synthesize a CLI approval or treat a planning result as a rendered reel.
         reference_images, reference_notes = collect_references(job['references'], directory / 'references')
+        music = collect_music(job, detail['files'], paths, directory / 'music')
         snapshot = dict(detail, local_job_id=local['id'], local_files=paths, local_reference_images=reference_images,
-                        reference_notes=reference_notes, portal_url=self.url)
+                        reference_notes=reference_notes, selected_music=music, portal_url=self.url)
         write_json(directory / 'pedido.json', snapshot)
         write_json(directory / f"pedido-r{job['revision']}.json", snapshot)
         if job.get('script'):
@@ -153,23 +156,88 @@ class Portal:
         result = self.call(f'/jobs/{validate_id(job_id)}/script', {'revision': job['revision'], 'script': text})
         return {k: result['job'][k] for k in ('id', 'state', 'script_revision')}
 
-    def reel(self, job_id, path, script_version):
+    def thumbnail(self, job_id, path, script_version, expected_sha):
+        path = Path(path)
+        if not path.is_file() or path.suffix.lower() not in ('.png', '.jpg', '.jpeg') or not 0 < path.stat().st_size <= 10 * 1024 * 1024:
+            raise AppError('Falta una portada válida de hasta 10 MB para este reel.')
+        if file_digest(path) != expected_sha:
+            raise AppError('La portada cambió después de su revisión visual.')
+        directory = self.root / validate_id(job_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        receipt_path = directory / f'thumbnail-{expected_sha}-v{script_version}.json'
+        if receipt_path.is_file():
+            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+            asset_id = receipt['asset_id']
+            ready = any(item['id'] == asset_id and item['state'] == 'ready' for item in self.get(job_id)['files'])
+            if not ready:
+                raise AppError('La carga anterior de la portada está pendiente o es incierta. No se repitió.')
+        else:
+            target = self.call(f'/jobs/{job_id}/files', {'kind': 'thumbnail', 'name': path.name,
+                                                       'size': path.stat().st_size, 'scriptRevision': script_version})
+            asset_id = target['id']
+            write_json(receipt_path, {'asset_id': asset_id, 'sha256': expected_sha, 'state': 'uploading'})
+            with path.open('rb') as stream:
+                part = 0
+                while block := stream.read(target['chunkSize']):
+                    part += 1
+                    with self.request(f'/files/{asset_id}/parts/{part}', method='PUT', raw=block) as response:
+                        json.load(response)
+            self.call(f'/files/{asset_id}/complete', {})
+        remote_hash = hashlib.sha256()
+        with self.request('/files/' + asset_id) as response:
+            while block := response.read(1024 * 1024):
+                remote_hash.update(block)
+        if remote_hash.hexdigest() != expected_sha or file_digest(path) != expected_sha:
+            raise AppError('La portada cargada no coincide con la imagen revisada.')
+        write_json(receipt_path, {'asset_id': asset_id, 'sha256': expected_sha, 'state': 'verified'})
+        return asset_id
+
+    def reel(self, job_id, path, script_version, verification=None):
         path = Path(path).resolve()
         job = self.get(job_id)['job']
         if job['approved_script_revision'] != script_version or job['script_revision'] != script_version:
             raise AppError('El MP4 debe corresponder a la versión de guion aprobada que indiques.')
         if path.suffix.lower() != '.mp4' or not path.is_file():
             raise AppError('Se requiere un archivo MP4 existente.')
+        if path.stat().st_size > 750 * 1024 * 1024:
+            raise AppError('El MP4 supera el límite de 750 MB.')
+        # Manual CLI and worker share the same fail-closed delivery path.
+        if verification is None:
+            from .portal_worker import validate_output
+            workspace = path.parent.parent
+            if path != workspace / 'output/reel.mp4':
+                raise AppError('La entrega necesita el paquete revisado en output/reel.mp4.')
+            _, verification = validate_output(workspace)
+        sha = file_digest(path)
+        gate = verification.get('delivery_review', {})
+        audio_review = verification.get('audio_review', {})
+        if (verification.get('video_sha256') != sha or gate.get('gate_version') != 1
+                or gate.get('passed') is not True or gate.get('video_sha256') != sha
+                or gate.get('visual_review') != 'performed' or gate.get('listening_review') != 'performed'
+                or gate.get('thumbnail_review') != 'performed'
+                or audio_review.get('passed') is not True or audio_review.get('export_sha256') != sha):
+            raise AppError('No hay una revisión completa de imagen y audio para este archivo exacto. La entrega sigue pendiente.')
+        cover = path.parent / 'portada.png'
+        if not cover.is_file() or not 0 < cover.stat().st_size <= 10 * 1024 * 1024 or file_digest(cover) != gate.get('thumbnail_sha256'):
+            raise AppError('Falta la portada exacta que pasó la revisión visual. No se inició la carga del reel.')
         probe = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)], capture_output=True, text=True, timeout=60)
         if probe.returncode:
             raise AppError('FFprobe no pudo leer el MP4.')
         metadata = json.loads(probe.stdout)
         if not any(s['codec_type'] == 'video' for s in metadata['streams']) or float(metadata.get('format', {}).get('duration', 0)) <= 0:
             raise AppError('El archivo no contiene un video reproducible.')
+        streams = []
+        for stream in metadata['streams']:
+            if stream.get('codec_type') not in ('video', 'audio'):
+                continue
+            start, seconds = stream_timing({**stream, 'start_time': stream.get('start_time', 0)}, stream['codec_type'])
+            streams.append({**{key: stream[key] for key in ('codec_type', 'codec_name', 'width', 'height', 'avg_frame_rate') if key in stream},
+                            'duration': seconds, 'start_time': start})
         decode = subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', str(path), '-f', 'null', '-'], capture_output=True, timeout=600)
         if decode.returncode:
             raise AppError('El MP4 tiene errores de decodificación. No se entrega.')
-        sha = file_digest(path)
+        if file_digest(path) != sha:
+            raise AppError('El MP4 cambió después de su revisión.')
         directory = self.root / validate_id(job_id)
         directory.mkdir(parents=True, exist_ok=True)
         receipt_path = directory / f'upload-{sha}-v{script_version}.json'
@@ -201,13 +269,21 @@ class Portal:
                 remote_hash.update(block)
         if remote_hash.hexdigest() != sha:
             raise AppError('La huella del MP4 remoto no coincide. No se envió a revisión.')
+        if file_digest(path) != sha:
+            raise AppError('El MP4 cambió durante la carga. No se habilitó la entrega.')
         current = self.get(job_id)['job']
-        if current.get('reel_id') == asset_id and current['state'] in ('reel_review', 'delivered'):
+        if current.get('reel_id') == asset_id and current['state'] == 'delivered':
             return {'id': job_id, 'state': current['state'], 'asset_id': asset_id, 'sha256': sha, 'unchanged': True}
+        thumbnail_sha = gate.get('thumbnail_sha256')
+        thumbnail_id = self.thumbnail(job_id, path.parent / 'portada.png', script_version, thumbnail_sha)
+        current = self.get(job_id)['job']
         quality = {'technicalPass': True, 'assetId': asset_id, 'scriptRevision': script_version, 'sha256': sha,
                    'duration': float(metadata['format']['duration']), 'fullDecode': True,
+                   'metadataPass': True, 'streams': streams,
+                   'deliveryReview': gate, 'audioReview': audio_review,
                    'humanApprovalRequired': False}
-        result = self.call(f'/jobs/{job_id}/stage-reel', {'revision': current['revision'], 'assetId': asset_id, 'quality': quality})
+        result = self.call(f'/jobs/{job_id}/stage-reel', {'revision': current['revision'], 'assetId': asset_id, 'quality': quality,
+                                                       'thumbnailId': thumbnail_id, 'thumbnailSha256': thumbnail_sha})
         write_json(receipt_path, dict(receipt, state=result['job']['state'], sha256_verified=True))
         return {'id': job_id, 'state': result['job']['state'], 'asset_id': asset_id, 'sha256': sha}
 

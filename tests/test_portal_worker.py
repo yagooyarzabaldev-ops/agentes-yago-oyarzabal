@@ -15,17 +15,26 @@ from marketing.portal_worker import (MUSIC_PATH, NARRATOR_PROFILE, SOURCE_FILES,
                                      execution_blocker, prepare_workspace, read_status, record_environment_blocker,
                                      narration_request, production_policy, requested_duration, resume, safe_target, start, validate_output)
 from marketing.store import file_digest, write_json
+from test_delivery_review import install_delivery_review_fixture
 
 
 class PortalWorkerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        # The waveform auditor has separate real FFmpeg/signal regressions.
+        # These worker tests exercise the independent delivery gate and wiring.
+        audit = patch('marketing.portal_worker.validate_audio_output',
+                      side_effect=lambda workspace, brief, qa, paths: {
+                          'passed': True, 'export_sha256': file_digest(paths['reel.mp4']),
+                          'report_sha256': 'a' * 64})
+        audit.start()
+        self.addCleanup(audit.stop)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def valid_output(self):
+    def valid_output(self, duration=67):
         root = self.root / 'workspace'
         (root / 'output').mkdir(parents=True)
         (root / 'images').mkdir()
@@ -51,9 +60,8 @@ class PortalWorkerTests(unittest.TestCase):
               'visual_mode': 'recreation', 'recreation_label': 'Recreación visual', 'recreation_label_evidence': 'images/0.png',
               'checks': [{'name': 'fixture check', 'evidence': 'fixture evidence'}],
               'perceptual_review': {'visual': 'pending', 'listening': 'pending', 'limits': 'fixture, no perceptual review'}}
+        metadata = install_delivery_review_fixture(root, qa, duration=duration)
         write_json(root / 'output/QA.json', qa)
-        metadata = {'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'width': 1080, 'height': 1920, 'avg_frame_rate': '30/1'},
-                                 {'codec_type': 'audio', 'codec_name': 'aac'}], 'format': {'duration': '67'}}
         def runner(command, **kwargs):
             return subprocess.CompletedProcess(command, 0, json.dumps(metadata) if command[0] == 'ffprobe' else '', '')
         return root, qa, runner
@@ -101,7 +109,7 @@ class PortalWorkerTests(unittest.TestCase):
         for invalid in (4,181,True,'bad'):
             with self.subTest(invalid=invalid),self.assertRaises(ProductionIssue):
                 requested_duration({'requested_duration_seconds':invalid})
-        root,qa,runner = self.valid_output()
+        root,qa,runner = self.valid_output(duration=15)
         brief = json.loads((root / 'brief.json').read_text())
         brief['requested_duration_seconds'] = 15
         write_json(root / 'brief.json',brief)
@@ -134,8 +142,43 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertEqual([command[0] for command in calls], ['ffprobe', 'ffmpeg'])
         self.assertIn('-xerror', calls[1])
         self.assertTrue(verification['decode_complete'])
-        self.assertEqual(verification['perceptual_review']['listening'], 'pending')
+        self.assertEqual(verification['perceptual_review']['listening'], 'performed')
+        self.assertTrue(verification['delivery_review']['passed'])
         self.assertEqual(paths['reel.mp4'], root / 'output/reel.mp4')
+
+    def test_pending_listening_never_reaches_delivery_or_audio_auditor(self):
+        root, qa, runner = self.valid_output()
+        qa['perceptual_review']['listening'] = 'pending'
+        write_json(root / 'output/QA.json', qa)
+        with patch('marketing.portal_worker.validate_audio_output') as auditor, self.assertRaisesRegex(ProductionIssue, 'escucha'):
+            validate_output(root, runner)
+        auditor.assert_not_called()
+
+    def test_audio_audit_failure_blocks_a_visually_reviewed_export(self):
+        root, _, runner = self.valid_output()
+        with patch('marketing.portal_worker.validate_audio_output', side_effect=AppError('Mezcla incorrecta')):
+            with self.assertRaisesRegex(AppError, 'Mezcla incorrecta'):
+                validate_output(root, runner)
+
+    def test_truncated_audio_and_stale_thumbnail_are_rejected(self):
+        root, qa, runner = self.valid_output()
+        def truncated(command, **kwargs):
+            result = runner(command, **kwargs)
+            if command[0] == 'ffprobe':
+                metadata = json.loads(result.stdout)
+                metadata['streams'][1]['duration'] = '33.5'
+                result.stdout = json.dumps(metadata)
+            return result
+        with self.assertRaisesRegex(AppError, 'streams'):
+            validate_output(root, truncated)
+        (root / 'output/portada.png').write_bytes(b'different cover after review')
+        with self.assertRaisesRegex(AppError, 'portada'):
+            validate_output(root, runner)
+
+    def test_request_duration_field_and_music_input_are_unambiguous(self):
+        self.assertEqual(requested_duration({'brief': 'Plano a los 10 segundos', 'production_requirements': {'duration_seconds': 45}}), 45)
+        policy = production_policy({'brief': 'Solo texto y música'}, [{'path': 'material/cumbia.mp3', 'role': 'music'}])
+        self.assertEqual(policy['voice_mode'], 'none')
 
     def test_request_without_voice_material_can_be_visual_text_and_music(self):
         job={'brief':'Quiero que muestres en 15 segundos cómo trabajan los agentes según el pedido del cliente',
@@ -253,6 +296,10 @@ class PortalWorkerTests(unittest.TestCase):
         source.write_bytes(b'client voice')
         (project / 'runtime/portal.private.json').write_text('sensitive credential')
         (project / '.env').write_text('private')
+        for relative in ('scripts/reel_documental/render.py', 'scripts/reel_portal/render.py', 'scripts/musica_opciones/revisar_mezcla.py'):
+            helper = project / relative
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            helper.write_text('# Synthetic production-helper fixture', encoding='utf-8')
         other = project / 'content/material/other-private.mp4'
         other.write_bytes(b'unrelated recording')
         snapshot = {'job': {'id': 'job123', 'title': 'Test', 'brief': 'Reel de 15 segundos',
@@ -275,8 +322,18 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertTrue((workspace/'config/portal-policy.json').is_file())
         self.assertEqual(result['reference_images'][0]['role'], 'reference_only')
         self.assertEqual((workspace / 'references/pin.jpg').read_bytes(), b'reference-only-image')
+        self.assertTrue((workspace / 'scripts/reel_documental/render.py').is_file())
+        self.assertTrue((workspace / 'scripts/musica_opciones/revisar_mezcla.py').is_file())
         with self.assertRaisesRegex(AppError, 'Ya existe'):
             prepare_workspace(project, snapshot, workspace, 'run123')
+        from shutil import copyfile
+        def changed_music(source, destination):
+            if Path(source) == music:
+                Path(destination).write_bytes(b'changed track during copy')
+            else:
+                copyfile(source, destination)
+        with patch('marketing.portal_worker.shutil.copyfile', side_effect=changed_music), self.assertRaisesRegex(AppError, 'durante la copia'):
+            prepare_workspace(project, snapshot, project / 'runtime/portal/workspaces/second', 'run456')
 
     def test_narrator_selection_needs_no_upload_and_is_part_of_fingerprint(self):
         for files in ([], [{'path': 'material/client.mp4'}]):
@@ -409,7 +466,7 @@ class PortalWorkerTests(unittest.TestCase):
             if change_at == 'before_delivery':
                 state['voice_mode'] = 'auto'
             return {'script_revision': 1}
-        def send_reel(job, path, revision):
+        def send_reel(job, path, revision, verification=None):
             events.append('reel')
             state['state'] = 'delivered'
             return {'state': 'delivered'}
@@ -591,7 +648,7 @@ class PortalWorkerTests(unittest.TestCase):
                     calls.append('script')
                     state['state'] = 'script_approved'
                     return {'script_revision': 1}
-                def send_reel(job, path, version):
+                def send_reel(job, path, version, verification=None):
                     calls.append('reel')
                     state['state'] = 'delivered'
                     if lost:
@@ -600,8 +657,13 @@ class PortalWorkerTests(unittest.TestCase):
                 portal.script, portal.reel = send_script, send_reel
                 worker = Worker(portal=portal, executor=lambda *args: calls.append('execute'),
                                 validator=lambda workspace: ({'guion.txt': workspace / 'output/guion.txt', 'reel.mp4': workspace / 'output/reel.mp4'}, {'video_sha256': 'hash'}))
+                fixture_brief = {'test': 'immutable briefing fixture'}
+                fixture_brief['input_fingerprint'] = brief_fingerprint(fixture_brief)
+                def prepared(root, snapshot, workspace, run_id):
+                    write_json(workspace / 'brief.json', fixture_brief)
+                    return fixture_brief
                 with patch('marketing.portal_worker.find_codex', return_value='codex.exe'), \
-                     patch('marketing.portal_worker.prepare_workspace'), \
+                     patch('marketing.portal_worker.prepare_workspace', side_effect=prepared), \
                      patch('marketing.portal_worker.activity', return_value=__import__('contextlib').nullcontext()), \
                      patch.object(worker, 'save_status'):
                     result = worker.process_one(dict(state))
@@ -624,6 +686,16 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertIn('grabación de voz', str(caught.exception))
         self.assertNotIn('PRIVATE', str(caught.exception))
         self.assertNotIn('QA.json', str(caught.exception))
+
+    def test_pending_review_is_not_misreported_as_missing_voice(self):
+        workspace = self.root / 'review-pending'
+        workspace.mkdir()
+        write_json(workspace / 'result.json', {'status': 'needs_material',
+                                             'summary': 'Falta la escucha completa del audio; la voz existe.'})
+        with self.assertRaises(ProductionIssue) as caught:
+            validate_output(workspace)
+        self.assertEqual(caught.exception.code, 'review_pending')
+        self.assertNotIn('grabación de voz', str(caught.exception))
 
     def blocked_log(self, workspace):
         log = workspace.parent.parent / 'receipts' / (workspace.name + '.codex.log')

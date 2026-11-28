@@ -71,3 +71,57 @@ python -m unittest discover -s tests -p test_music_track.py -v
 ```
 
 Las recetas `componer.py`, `comparar.py`, `revisar.py` y `bigbeat.py` conservan las exploraciones anteriores. `analizar_referencia.py` sirve para medir un fragmento local completo sin convertirlo en un sample. Su existencia no modifica la fuente predeterminada seleccionada en el perfil.
+
+## Auditoría reutilizable del export
+
+`revisar_mezcla.py` audita **los stems definitivos y el AAC que realmente se entregará**. Es local, de solo lectura y no usa APIs, modelos ni reproducción. Devuelve `passed`, `blockers`, `warnings`, `checks`, hashes de todas las entradas y `perceptual_listening: false`. Un resultado técnico aprobado no acredita escucha, contenido hablado, género musical ni naturalidad.
+
+El worker puede importar desde la raíz del proyecto:
+
+```python
+from scripts.musica_opciones.revisar_mezcla import audit_mix
+
+review = audit_mix(
+    voice_path=voice_stem_path,
+    music_path=music_stem_path,
+    export_path=final_mp4_path,
+    voice_regions_path=voice_edl_path,
+    music_source_path=original_track_path,
+    music_manifest_path=mix_manifest_path,
+    policy={"require_narration_coverage": voice_mode == "narrator"},
+    narration_source_path=authorized_narrator_wav if voice_mode == "narrator" else None,
+    narration_manifest_path=authorized_narrator_json if voice_mode == "narrator" else None,
+)
+# Guardar review en el paquete y bloquear la entrega si not review["passed"].
+```
+
+En `voice_mode == "none"`, pasar `voice_path=None` y `voice_regions_path=None`, con `require_narration_coverage=False`. No crear un WAV de voz ficticio. La continuidad musical, identidad de fuente, suma de stems, AAC y niveles siguen revisándose. Una voz real de cámara puede desactivar el requisito editorial de cobertura, pero mantiene controles de presencia dentro de sus regiones y de separación musical.
+
+Para locutor generado por el host, pasar **ambos** `narration_source_path` y `narration_manifest_path`, apuntando al WAV y `narrator.json` originales protegidos por el recibo del host. La función independiente `validate_authorized_narration(...)` comprueba que el stem final use todos los IDs del original una única vez. Admite reordenar bloques e insertar pausas; toma `start_seconds/end_seconds` del manifest autorizado y exige que cada bloque conserve exactamente su cantidad de muestras. Si la EDL declara `source_start/source_end`, deben coincidir con esos intervalos; velocidad debe ser 1. No confundir conservar el archivo original con haberlo usado en el export.
+
+Además compara el PCM de cada bloque contra su fuente en el mismo reloj: ventanas de 5 ms, ajuste de ganancia positiva lineal, correlación ≥0,985 y error relativo ≤0,15; tolera hasta 1% de ventanas fuera de esos márgenes, pero ningún tramo de 20 ms. Esto permite la ganancia y el control suave de picos, comprobados con un limitador local real. No alinea, estira ni busca otro fragmento para pasar. Registra señal fuera de las regiones autorizadas, con margen de 5 ms para el filtro de remuestreo. Estos márgenes son tolerancias de procesamiento, no prueba de pronunciación ni escucha. La CLI incorpora `--narration-source` y `--narration-manifest`. El worker debe vincular esas entradas al recibo original del narrador; las opciones siguen siendo opcionales para voces aportadas por el usuario y piezas sin voz.
+
+Controles y evidencia:
+
+- **Narrador presente:** las regiones del EDL deben cubrir al menos 70% del reloj y la voz detectada debe llegar al último 90%. No basta extender una región sobre silencio: se mide presencia cada 50 ms y actividad dentro de cada bloque. Una pausa final excepcional debe declararse en el EDL como `intentional_pauses: [{"start": 42, "end": 45, "reason": "Sostener el resultado final"}]`, sin solaparse con regiones de voz y cubriendo la cola después de la narración real. Esa excepción al cierre no reduce el requisito de cobertura.
+- **Voz frente a música:** ventanas de 200 ms sobre los stems finales; puerta de −32 dBFS y puerta adicional de −42 dBFS para la banda 300–3400 Hz. Se exigen p10 ≥10 dB y mediana ≥14 dB por bloque, en banda completa y de voz. Se conservan exclusiones y mínimos aislados. Es evidencia de señal, no un diagnóstico de inteligibilidad.
+- **Música continua:** exige hash del original y declaraciones coherentes de inicio 0, velocidad 1, ausencia de loops, cortes y EQ, además de duración. Contrasta también cada 20 ms del stem con el prefijo del original en el mismo reloj. Solo permite una ganancia escalar positiva que evoluciona suavemente; no busca otro offset para hacer coincidir un corte. Las zonas silenciosas o pasajes exactamente repetidos del original no permiten determinar un origen único, y el informe lo declara.
+- **Mezcla que corresponde al export:** compara directamente el AAC decodificado con voz + música, sin corregir tiempos o ganancia. Mide error, correlación y cambio de volumen por ventanas de 200 ms. Tolera pérdida de compresión y padding final inaudible; bloquea truncamientos, otra mezcla, cambios de volumen importantes y tramos ausentes. Este control requiere stems finales de una suma lineal: un master que agregó dinámica de bus después de guardar los stems necesita volver a exportar sus stems correspondientes.
+- **AAC real:** mide LUFS y pico verdadero del archivo entregado, con rango predeterminado de −18 a −13 LUFS y pico inferior a −2 dBTP. Verifica duración contra el reloj del MP4 y revalida hashes al terminar. Un AAC sin video se admite para pruebas locales, con advertencia explícita.
+
+Los umbrales están en `DEFAULT_POLICY`; `policy` admite reemplazos explícitos de esas claves y rechaza claves desconocidas o valores inválidos. Una excepción editorial debe quedar en la política guardada en el informe. Nunca convertir falta de entrada, lectura fallida o evidencia insuficiente en aprobación.
+
+CLI equivalente (no sobrescribe informes):
+
+```powershell
+python scripts/musica_opciones/revisar_mezcla.py `
+  --voice runtime/mezcla/voz_final.wav `
+  --music runtime/mezcla/musica_final.wav `
+  --export entregas/version/video.mp4 `
+  --voice-regions entregas/version/voz-edl.json `
+  --music-source content/material/music/track-original.mp3 `
+  --music-manifest entregas/version/musica/procedencia-y-mezcla.json `
+  --report entregas/version/audio-verification.json
+```
+
+La salida es 0 cuando pasan los controles técnicos y 2 cuando hay bloqueantes; `--policy archivo.json` permite los ajustes explícitos. Las pruebas `test_audio_review.py` usan señales sintéticas, WAV y AAC locales, sin generar videos. Comprueban narración que termina a mitad, EDL inflado, pausa final explícita, música tapando voz, pista desplazada o repetida, mezcla distinta en AAC y modo sin voz.

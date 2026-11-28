@@ -1,5 +1,7 @@
 # Portada y copy
 
+Cada reel necesita una miniatura representativa del contenido según [Revisión de entregas](../production/REVISION-DE-ENTREGAS.md). Entregar `output/portada.png`, su hash y `source_scene_id`, con juicio real de lectura y representatividad en `visual.thumbnail`. En una transformación con antes y resultado, elegir una escena del resultado; una foto previa no puede anunciar el corte final. Cambiar la portada invalida su revisión. No dar por terminado el recurso hasta contrastarlo con el export exacto.
+
 Aplicá `production/COORDINACION-EDITORIAL.md`. Recibí la idea central, identidad y evidencia del mismo guion y montaje. Portada, título y copy anticipan exactamente la explicación y el resultado mostrados; no agregan promesas para atraer atención. Contrastá nombres, personajes, skills y afirmaciones con las escenas finales cuando existan. Si solo recibiste un plan, tu propuesta queda pendiente de ese contraste. Entregá a Calidad y Publicación texto/portada identificados con la versión de video a la que corresponden.
 
 Entregá youtube_title, youtube_description, instagram_caption, hashtags, first_comment, tres covers de hasta cuatro palabras e image_prompt. Un gancho claro y relacionado con el contenido real, sin cifras, resultados ni sorpresa impostada.

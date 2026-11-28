@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,9 +9,72 @@ from unittest.mock import patch
 from marketing.config import AppError
 from marketing.portal import NoRedirect, Portal, validate_id
 from marketing.portal_references import allowed, collect
+from marketing.store import file_digest
 
 
 class PortalTests(unittest.TestCase):
+    def test_reviewed_video_and_cover_travel_together_with_numeric_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            output = folder / 'workspace/output'
+            output.mkdir(parents=True)
+            video = output / 'reel.mp4'
+            video.write_bytes(b'unit-test video; not actual media')
+            cover = output / 'portada.png'
+            cover.write_bytes(b'unit-test cover; not actual media')
+            sha, cover_sha = file_digest(video), file_digest(cover)
+            gate = {'gate_version': 1, 'passed': True, 'video_sha256': sha, 'visual_review': 'performed',
+                    'listening_review': 'performed', 'thumbnail_review': 'performed', 'thumbnail_sha256': cover_sha,
+                    'video_duration_seconds': 45, 'audio_duration_seconds': 45, 'references_checked': True,
+                    'scene_count': 1, 'review_sha256': 'b' * 64}
+            verification = {'video_sha256': sha, 'delivery_review': gate,
+                            'audio_review': {'passed': True, 'export_sha256': sha, 'report_sha256': 'c' * 64}}
+            metadata = {'format': {'duration': '45.000000'}, 'streams': [
+                {'codec_type': 'video', 'codec_name': 'h264', 'width': 1080, 'height': 1920,
+                 'avg_frame_rate': '30/1', 'duration': '45.000000'},
+                {'codec_type': 'audio', 'codec_name': 'aac', 'duration': 'N/A', 'duration_ts': 2160000, 'time_base': '1/48000'}]}
+            portal = object.__new__(Portal)
+            portal.root = folder / 'receipts'
+            job = {'id': 'job', 'revision': 3, 'state': 'script_approved', 'approved_script_revision': 1, 'script_revision': 1}
+            assets, contents, staged = [], {}, []
+            def call(route, body):
+                if route.endswith('/files'):
+                    ident = body['kind']
+                    assets.append({'id': ident, 'state': 'ready'})
+                    contents[ident] = b''
+                    return {'id': ident, 'chunkSize': 10}
+                if route.endswith('/complete'): return {'state': 'ready'}
+                if route.endswith('/stage-reel'):
+                    staged.append(body)
+                    job.update(state='delivered', reel_id=body['assetId'])
+                    return {'job': dict(job)}
+                self.fail(route)
+            def request(route, **kwargs):
+                ident = route.split('/')[2]
+                if '/parts/' in route:
+                    contents[ident] += kwargs['raw']
+                    return io.BytesIO(b'{}')
+                return io.BytesIO(contents[ident])
+            portal.get = lambda _: {'job': dict(job), 'files': assets}
+            portal.call, portal.request = call, request
+            def run(command, **kwargs):
+                return subprocess.CompletedProcess(command, 0, json.dumps(metadata) if command[0] == 'ffprobe' else '', '')
+            with patch('marketing.portal.subprocess.run', side_effect=run):
+                result = portal.reel('job', video, 1, verification=verification)
+                second = portal.reel('job', video, 1, verification=verification)
+            self.assertEqual(result['state'], 'delivered')
+            self.assertTrue(second['unchanged'])
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(staged[0]['thumbnailId'], 'thumbnail')
+            self.assertEqual(staged[0]['thumbnailSha256'], cover_sha)
+            self.assertEqual(contents['thumbnail'], cover.read_bytes())
+            self.assertEqual(contents['reel'], video.read_bytes())
+            self.assertIsInstance(staged[0]['quality']['streams'][0]['duration'], float)
+            cover.write_bytes(b'changed cover')
+            with patch.object(portal, 'call') as mutation, self.assertRaisesRegex(AppError, 'portada exacta'):
+                portal.reel('job', video, 1, verification=verification)
+            mutation.assert_not_called()
+
     def test_pinterest_references_never_fetch_other_hosts_or_credentials(self):
         for url in ('https://localhost/x','https://pinterest.com.evil.test/x','https://u:p@pinterest.com/x','http://pin.it/x'):
             self.assertFalse(allowed(url))

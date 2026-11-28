@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "scope": "Pedidos del portal de reels",
   "precedence": "Esta política específica del portal prevalece sobre los requisitos personales de voz, cámara y captura real de los contratos copiados. Las instrucciones explícitas del cliente se conservan.",
   "without_voice_material": {
@@ -37,10 +37,25 @@
     "minimum_distinct_images": 10
   },
   "music": {
+    "selection": "La elección explícita del pedido prevalece sobre el track predeterminado. Usar primero el archivo adjunto o la caché local de ese pedido; nunca sustituir una cumbia pedida por otra música sin indicación.",
     "from_second": 0,
     "speed": 1,
     "loop": false,
     "add_after_picture_lock": true,
     "sidechain": "Solo cuando existe una pista de voz (aportada o locutor local) que lo gobierna. Sin voz: pista continua, sin sidechain ficticio."
+  },
+  "delivery": {
+    "maximum_file_bytes": 786432000,
+    "explicit_duration_tolerance_seconds": 0.05,
+    "documentary_uses_real_footage": true,
+    "documentary_requires_ten_generated_images": false,
+    "thumbnail_required": true,
+    "thumbnail_represents": "La idea central y el resultado observado; si hay antes/después, la portada debe representar el resultado real.",
+    "review_contract": "production/REVISION-DE-ENTREGAS.md",
+    "visual_review_required": true,
+    "full_listening_required": true,
+    "technical_checks_are_not_listening": true,
+    "pending_review_blocks_delivery": true,
+    "no_automatic_paid_review": true
   }
 }

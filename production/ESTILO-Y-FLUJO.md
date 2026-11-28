@@ -4,7 +4,9 @@ El 15 de noviembre de 2026 Yago eligió el reel **Sistemas con IA, montaje V10 +
 
 La base identifica un lenguaje audiovisual. Las próximas piezas necesitan ideas, imágenes y acciones propias: no repetir el mismo video con otro título.
 
-**Actualización musical del 21/11/2026 — perfil v4:** Yago seleccionó su track «Yago Oyarzabal - chatgpt» para usarlo siempre desde el principio hasta la duración del video, con sidechain suave mientras habla. Reemplaza las selecciones musicales anteriores como default. La fuente dura aproximadamente 2:05; la copia privada está en `content/material/music/yago-chatgpt.mp3`, con procedencia en `production/music-default.json`. Conservar velocidad, timbre y estructura; no crear otro arreglo, buscar otra entrada ni hacer loop. Si falta o no alcanza, informar el límite antes de mezclar. La autoría y autorización fueron declaradas por Yago. Se conservan la base visual, las duraciones editoriales y las aprobaciones históricas.
+Las nuevas entregas del portal aplican [Revisión de entregas](REVISION-DE-ENTREGAS.md). Una duración expresa se respeta con tolerancia de un cuadro o 50 ms; una selección musical expresa prevalece sobre el default. El montaje documental de originales conserva acciones y gestos sin exigir diez imágenes congeladas. Clasificar antes/proceso/resultado por evidencia, adaptar ambiente y luminancia de referencias, revisar seguimiento del sujeto y entregar una portada representativa. Los controles de export no habilitan entrega con revisión visual o acústica pendiente.
+
+**Actualización musical del 21/11/2026 — perfil v4:** Yago seleccionó su track «Yago Oyarzabal - chatgpt» como predeterminado, desde el principio hasta la duración del video y con sidechain suave mientras habla. Reemplaza las selecciones musicales anteriores como default y conserva prioridad una elección expresa para la pieza. La fuente dura aproximadamente 2:05; la copia privada está en `content/material/music/yago-chatgpt.mp3`, con procedencia en `production/music-default.json`. Conservar velocidad, timbre y estructura; no crear otro arreglo, buscar otra entrada ni hacer loop. Si falta o no alcanza, informar el límite antes de mezclar. La autoría y autorización fueron declaradas por Yago. Se conservan la base visual, las duraciones editoriales y las aprobaciones históricas.
 
 Música entrega el fragmento desde cero, el stem con ducking, el master y una envolvente verificable de reducción y recuperación. Montaje copia el video en revisiones exclusivamente musicales y Calidad contrasta fuente, inicio, duración y ganancia, además del AAC final. La escucha y la medición son comprobaciones diferentes. La herramienta `scripts/musica_opciones/usar_track.py` puede usar directamente el track del perfil.
 
@@ -37,6 +39,8 @@ El video base y la etiqueta `video-base-v1` conservan su aprobación histórica.
 ## Cantidad de imágenes — perfil v3
 
 Yago corrigió la primera prueba de «idea a video»: cuatro imágenes y numerosos gráficos no alcanzaban. Desde el perfil v3, `minimum_distinct_images` vale 10 por video, además de la variedad de escenas y animaciones. No es un conteo de planos: varios encuadres, colorizaciones o movimientos sobre el mismo original cuentan como una imagen.
+
+La excepción del portal para `documentary` trabaja con grabaciones originales y sus tramos verificados. No transforma cuadros extraídos, crops ni zooms en nuevos originales ni congela el trabajo para cumplir el mínimo ilustrado. Conserva evidencia de fuentes, funciones narrativas, acciones y cambios de toma; los demás modos mantienen el requisito de su perfil.
 
 Dirección visual distingue `asset_type` (`image` o `native`) e `image_id` del origen, vacío para gráficos nativos. El validador cuenta IDs de imagen distintos y bloquea menos de diez antes de motion/montaje. Su informe registra `planned_distinct_images` e `image_asset_review: pending`: no ha inspeccionado archivos. Referencias y montaje conservan procedencia y timecodes; calidad contrasta archivos/hashes y escenas del export para detectar alias del mismo recurso y asegurar que las imágenes realmente se vean. Ninguna miniatura imperceptible cumple el requisito.
 
@@ -144,6 +148,8 @@ python content/construccion/audio_chicago_sin_bajo_02.py --instrumental-only --d
 Para mezclar otra pieza, pasar parámetros con su duración y rangos de aclaraciones, además de --voice y --picture. Revisar los timecodes de las muestras de escucha del script si cambia la estructura. Nunca sobrescribir el master aprobado como parte de una prueba.
 
 ## Revisión y entrega
+
+Aplicar el esquema de [Revisión de entregas](REVISION-DE-ENTREGAS.md) al paquete del portal. La revisión completa cubre imagen y audio por separado, con rangos, observaciones y archivos de evidencia ligados a MP4/plan/portada. ASR y mediciones locales complementan la escucha; buscar primero herramientas y modelos locales existentes antes de proponer otro servicio. Si no se realizó el control requerido, conservarlo como pendiente y no entregar como terminado.
 
 La revisión automática comprueba lo que puede medir. No escribir «escuchado», «sincronizado» o «aprobado» sin esa revisión. El informe de cada pieza registra:
 

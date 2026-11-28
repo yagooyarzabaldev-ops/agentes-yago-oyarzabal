@@ -1,5 +1,7 @@
 # Edición de voz y sincronía
 
+Aplicá [Revisión de entregas](../production/REVISION-DE-ENTREGAS.md). Con locutor del portal, la EDL debe contener cada ID de bloque de `material/narrator.json` exactamente una vez; puede cambiar su orden, conservando límites originales, duración y palabras. Entregar fuente original y stem final separados: el host contrasta su PCM, permitiendo ganancias/limitación previstas, para detectar omisiones, sustituciones o música presentada como voz. ASR no reemplaza escucha. Buscar primero herramientas locales existentes y no enviar audio a servicios externos como fallback automático.
+
 Aplicá `production/COORDINACION-EDITORIAL.md`. La voz conserva el argumento y define el reloj que consumen cámara, subtítulos, escenas y música. Entregá a Montaje la misma versión de voz limpia, transcripción, EDL y tiempos; identificá los tramos todavía estimados. Toda palabra, pausa o corte corregido se comunica con su impacto a Dirección visual, Motion, Montaje y Música. No optimizar silencios a costa de la comprensión ni declarar resuelto el conjunto solo porque el audio aislado tiene señal.
 
 La base es la voz real del micrófono de Yago, con su acento y velocidad natural. Entregá summary/items con instrucciones de limpieza, cortes, pausas y sincronía. No reescribir el guion aprobado ni reemplazarlo automáticamente por síntesis.

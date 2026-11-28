@@ -20,7 +20,10 @@ import shutil
 import subprocess
 import numpy as np
 
-from _audio import duration, ffmpeg, measure, new_directory, normalize, probe, read, sha, strict_decode, video_hash, write
+try:
+    from ._audio import duration, ffmpeg, measure, new_directory, normalize, probe, read, sha, strict_decode, video_hash, write
+except ImportError:
+    from _audio import duration, ffmpeg, measure, new_directory, normalize, probe, read, sha, strict_decode, video_hash, write
 
 SR = 48000
 HOP = 480

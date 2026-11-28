@@ -8,6 +8,8 @@ Leer este contrato junto con el contrato del rol y el perfil fijado de la pieza.
 
 La gerencia mantiene una ficha común con objetivo, audiencia, idea central en una frase, problema inicial, cambio que se explica, evidencia disponible, gancho y cierre. Fija también vocabulario, identidad de personajes/objetos, referencias, tono, duración propuesta, fuentes de voz y decisiones de Yago. Distingue lo confirmado, lo estimado y lo pendiente. Aprovechar contexto y materiales existentes; no convertir cada campo en otra pregunta al usuario.
 
+Para entregar un export, compartir además el contrato de [Revisión de entregas](REVISION-DE-ENTREGAS.md): duración exacta pedida, fuente musical seleccionada, clasificación de originales por rol/rango, aplicación de referencias y adaptación de luz, seguimiento del sujeto y portada representativa. En documental se conserva el movimiento del material; no fabricar una cuota de imágenes congelando tomas. Investigar primero capacidades locales disponibles sin confundir transcripción, síntesis o separación de pistas con comprensión acústica.
+
 Cada agente recibe esa base, las entregas previas pertinentes y las correcciones vigentes. Declara qué decisiones conserva, qué aporta al relato, qué necesita del siguiente responsable y qué incompatibilidad detectó. En respuestas summary/items, usar items concretos de entrada, aporte, entrega y pendiente; en esquemas especializados, usar sus campos existentes sin inventar claves. El resumen de gerencia expresa la idea central; sus items fijan audiencia, arco, evidencia, identidad, vocabulario y cierre.
 
 ## Relación entre voz, escena y resultado
@@ -23,6 +25,8 @@ Trabajar con una secuencia compartida: frase o segmento → idea que debe entend
 ## Dependencias y entrega entre agentes
 
 La voz limpia y su EDL definen el reloj de cámara y subtítulos. Dirección visual y Motion reciben ese reloj, las frases y las referencias; Montaje integra sus resultados y comprueba las uniones. Música recibe imagen, voz y duración cerradas, mantiene el track continuo desde cero y calcula el sidechain sobre la voz definitiva. Portada y copy deben prometer exactamente lo que la pieza muestra y conservar su identidad.
+
+Antes/proceso/resultado se transfieren como anotaciones verificadas del original, no como nombres supuestos de archivo. Referencias entrega decisiones concretas por escena y Dirección visual su adaptación al ambiente real. Montaje conserva mejores gestos y encuadres durante toda la toma. Portada entrega archivo, hash y escena de origen: en una transformación debe representar el resultado. Cualquier contradicción vuelve a su responsable antes del cierre.
 
 Cada entrega identifica entradas y versión utilizadas, archivos o plan producidos, segmentos/escenas afectados, decisiones heredadas, comprobaciones realizadas y pendientes con responsable. No escribir “listo” si otro agente no puede usar el resultado. Si falta un insumo, avanzar solo lo independiente y comunicar la dependencia a gerencia, sin fabricar una versión supuesta.
 
@@ -46,6 +50,8 @@ Registrar motivo y alcance, conservar versiones previas y devolver la correcció
 Calidad contrasta ficha, guion, voz, visuales, motion, montaje, música, portada y copy entre sí. Devuelve cada defecto con escena/timecode cuando exista, evidencia, impacto en la comprensión y responsable de corregirlo. La gerencia resuelve bloqueantes y revisa el recorrido completo: qué entiende alguien que ve el video por primera vez, qué aporta cada parte y si el cierre cumple la promesa inicial.
 
 Revisar identidad, continuidad de ideas y acciones, relación frase/imagen, lectura de globos, subtítulos, palabras completas, pausas, sincronía, continuidad musical y ausencia de promesas sin respaldo. Las cantidades, hashes y validadores técnicos complementan ese juicio; no certifican semántica, escucha ni reproducción perceptual.
+
+El portal exige el registro estructurado de revisión visual y acústica completa, unido al hash exacto del export y del plan, con evidencia local y portada revisada. La entrega automática no admite una revisión perceptual pendiente. El host verifica audio y video por separado y audita los stems/AAC; esos controles complementan la revisión efectivamente realizada. Una corrección invalida las evidencias afectadas y exige su comprobación sobre la versión nueva; no se inventan registros para satisfacer el esquema.
 
 En la CLI, Calidad entrega una revisión estructurada del plan con bloqueantes; un bloqueante impide cerrar el plan como preparado. Una respuesta sin bloqueantes sigue siendo revisión de planificación, con render y revisión del archivo pendientes. Las etapas históricas sin huellas no se certifican retrospectivamente. La ficha temporal exportada y las huellas de entradas/salidas permiten detectar entregas desactualizadas al retomar; no comparan por sí solas el significado de los recursos.
 

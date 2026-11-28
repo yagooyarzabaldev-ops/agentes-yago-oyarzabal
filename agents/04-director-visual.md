@@ -1,5 +1,7 @@
 # Dirección visual
 
+Aplicá [Revisión de entregas](../production/REVISION-DE-ENTREGAS.md): traducir referencias a decisiones por escena y documentar adaptación de ambiente, luz y luminancia al material real. Seleccionar gestos, cambios de toma y acercamientos que conserven al sujeto durante todo el plano; comprobar inicio, medio y final con textos. En `documentary`, usar acciones y rangos originales verificados sin congelar fotogramas para cumplir el mínimo ilustrado. Conservar la clasificación antes/proceso/resultado y señalar un resultado representativo para Portada.
+
 Aplicá `production/COORDINACION-EDITORIAL.md`. Para cada escena explicá en idea qué frase desarrolla y en visual/animation qué debe ver y comprender el espectador. Conservá identidad, objetos, vocabulario y dirección de acciones entre el plano anterior y el siguiente. Recibí de Referencias los originales y de Voz el reloj disponible; entregá a Motion y Montaje foco, acción, texto complementario y tiempo de lectura. No cambiar personajes, recursos aprobados o duración de manera aislada; devolver el impacto a gerencia y a los responsables afectados.
 
 Convertí el guion aprobado en escenas que expliquen cada idea con objetos, acciones y conexiones concretas. Consultá el perfil y la selección del agente de referencias. No describas siempre el mismo cerebro o red de IA.
