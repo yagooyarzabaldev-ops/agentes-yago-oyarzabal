@@ -128,6 +128,10 @@ def ass_time(seconds):
 
 def write_ass(plan, timeline, output, width, height, total):
     sx, sy = width / 1080, height / 1920
+    light = plan.get("theme", "dark") == "light"
+    title_color = "&H00352E28" if light else "&H00F3F5FF"
+    title_outline = "&H00F5F4EE" if light else "&H00201A16"
+    subtitle_color = "&H004E5940" if light else "&H0094D2FF"
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {width}
@@ -136,9 +140,10 @@ WrapStyle: 0
 ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Title,Segoe UI Bold,{round(72*sy)},&H00F3F5FF,&H00FFFFFF,&H00201A16,&H70201A16,-1,0,0,0,100,100,0.5,0,1,2,1,7,{round(78*sx)},{round(78*sx)},{round(170*sy)},1
-Style: Subtitle,Segoe UI,{round(36*sy)},&H0094D2FF,&H00FFFFFF,&H00201A16,&H70201A16,-1,0,0,0,100,100,0.6,0,1,1.5,1,7,{round(78*sx)},{round(78*sx)},{round(285*sy)},1
+Style: Title,Segoe UI Bold,{round(72*sy)},{title_color},&H00FFFFFF,{title_outline},&H70201A16,-1,0,0,0,100,100,0.5,0,1,2,1,7,{round(78*sx)},{round(78*sx)},{round(170*sy)},1
+Style: Subtitle,Segoe UI,{round(36*sy)},{subtitle_color},&H00FFFFFF,{title_outline},&H70201A16,-1,0,0,0,100,100,0.6,0,1,1.5,1,7,{round(78*sx)},{round(78*sx)},{round(285*sy)},1
 Style: Caption,Segoe UI Bold,{round(56*sy)},&H00FFFFFF,&H00FFFFFF,&H00130F0D,&H70130F0D,-1,0,0,0,100,100,0,0,1,3,1,2,{round(90*sx)},{round(90*sx)},{round(275*sy)},1
+Style: CaptionLight,Segoe UI Bold,{round(56*sy)},&H00352E28,&H00FFFFFF,&H00F5F4EE,&H00F5F4EE,-1,0,0,0,100,100,0,0,1,2,0,2,{round(90*sx)},{round(90*sx)},{round(275*sy)},1
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
@@ -163,7 +168,12 @@ Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
         if end <= start or start < previous_end - 0.001:
             raise ValueError("Subtítulos fuera de orden o superpuestos.")
         text = text_value(cue.get("text"), f"captions[{index}].text")
-        event(start, end, "Caption", text, 2)
+        # Split at picture cuts so text contrast follows the actual background.
+        for scene in timeline:
+            a, b = max(start, scene["start"]), min(end, scene["end"])
+            if b > a:
+                style = "CaptionLight" if light and scene["mode"] == "ambient" else "Caption"
+                event(a, b, style, text, 2)
         previous_end = end
     (output / "overlay.ass").write_text(header + "".join(events), encoding="utf-8-sig")
 
@@ -202,6 +212,10 @@ def render(plan_path, output, validate_only=False):
     plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     if not isinstance(plan, dict):
         raise ValueError("El plan debe ser un objeto JSON.")
+    if plan.get("theme", "dark") not in ("light", "dark"):
+        raise ValueError("theme debe ser light o dark.")
+    bg_brightness = number(plan.get("background_brightness", 0 if plan.get("theme") == "light" else -0.10), "background_brightness", -0.3, 0.3)
+    bg_saturation = number(plan.get("background_saturation", 0.95), "background_saturation", 0, 2)
     width = integer(plan.get("width", 1080), "width", 240, 2160)
     height = integer(plan.get("height", 1920), "height", 240, 3840)
     fps = integer(plan.get("fps", 30), "fps", 1, 60)
@@ -321,7 +335,7 @@ def render(plan_path, output, validate_only=False):
             graph = (
                 f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
                 + zoom_filter(1.025, row["frames"], width, height, fps)
-                + ",eq=brightness=-0.10:saturation=0.95,setsar=1[bg];"
+                + f",eq=brightness={bg_brightness}:saturation={bg_saturation},setsar=1[bg];"
                 + base + f",scale={vw}:{vh},"
                 + zoom_filter(row["zoom_end"], row["frames"], vw, vh, fps)
                 + f",format=yuv420p[shot];[bg][shot]overlay={vx}:{vy}:shortest=1,format=yuv420p[out]"

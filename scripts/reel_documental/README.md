@@ -10,6 +10,7 @@ El JSON define `width`, `height`, `fps`, `background`, un diccionario `sources` 
 - `crop` es `[x,y,ancho,alto]` sobre la imagen ya orientada; `null` usa toda la fuente. `pan_end` desplaza el recorte durante la escena y `zoom_end` admite acercamientos progresivos de 1 a 1,35. Son movimientos digitales, no cámaras nuevas.
 - Las fotos se orientan por EXIF y se conservan durante la escena. No convertir clips en fotos para satisfacer una cantidad: los gestos requieren entrada, acción y salida reales.
 - `background` es una imagen original cuyo uso y procedencia debe registrar el plan. Una referencia de ambiente necesita una traducción visible de materiales, iluminación y profundidad; un cambio de color no acredita esa adaptación.
+- `theme: "light"` conserva la luminosidad del fondo y usa títulos oscuros. Los subtítulos cambian de contraste al pasar del ambiente claro al retrato. `background_brightness` (−0,3 a0,3) y `background_saturation` (0 a2) permiten ajustar el entorno. Comparar con las paredes, luz y balance de color de la grabación: una referencia no justifica un ambiente oscuro si la pieza pide continuidad con tomas claras.
 
 Antes de editar, identificar fuentes y timecodes de antes, proceso, interacción a cámara y resultado. Revisar explícitamente el final de las grabaciones. Una hoja de contacto orienta la búsqueda; la selección exige inspeccionar la secuencia. Conservar velocidad natural en gestos y resultado, usando cámara rápida cuando aporte al proceso.
 

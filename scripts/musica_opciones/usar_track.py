@@ -91,7 +91,105 @@ def gain_motion_metrics(reduction):
             'changes_over1db_per50ms':int((np.abs(reduction[5:]-reduction[:-5])>1).sum())}
 
 
-def sidechain(voice, preduck, threshold_db, ratio, knee_db, maximum_db, attack_ms, release_ms, hold_ms=0):
+def load_voice_regions(path, seconds):
+    """Read final timeline coordinates, never source_start/source_end from an EDL."""
+    document=read(path)
+    blocks=document.get('blocks') if isinstance(document,dict) else document
+    if not isinstance(blocks,list) or not blocks:raise ValueError('Voice regions must contain a nonempty blocks list')
+    regions=[]
+    for index,block in enumerate(blocks):
+        if not isinstance(block,dict):raise ValueError('Each voice region must be an object with start/end')
+        try:start=float(block['start']);end=float(block['end'])
+        except (KeyError,TypeError,ValueError):raise ValueError('Each voice region needs numeric start/end') from None
+        if not all(math.isfinite(value) for value in (start,end)) or not 0<=start<end<=seconds+1/SR or round(end*SR)<=round(start*SR):
+            raise ValueError('Voice region lies outside the final timeline')
+        if regions and start<regions[-1]['end']:raise ValueError('Voice regions must be ordered and nonoverlapping')
+        regions.append({'id':str(block.get('id',f'b{index+1:02d}')),'start':start,'end':min(end,seconds)})
+    return regions
+
+
+def window_levels(samples):
+    """RMS and rectangular-window DFT energy; analysis only, no rendered audio EQ."""
+    values=np.asarray(samples,dtype=float)
+    full=float(np.sqrt(np.mean(values**2)))
+    spectrum=np.fft.rfft(values,axis=0)
+    frequencies=np.fft.rfftfreq(len(values),1/SR)
+    band=(frequencies>=300)&(frequencies<=3400)
+    # All selected bins have conjugate negative-frequency partners.
+    band_rms=float(np.sqrt(2*np.sum(np.abs(spectrum[band])**2)/(len(values)**2*values.shape[1])))
+    return {'fullband_dbfs':20*math.log10(max(full,1e-12)),
+            'speechband_dbfs':20*math.log10(max(band_rms,1e-12))}
+
+
+def voice_music_separation(voice,music,regions,gate_dbfs=-32.,target_db=10.,band_gate_dbfs=-42.,activity_voice=None):
+    """Measure both real stems in 200ms windows, 100ms hop, within each phrase."""
+    if len(voice)!=len(music):raise ValueError('Stem durations differ')
+    detector=voice if activity_voice is None else activity_voice
+    if len(detector)!=len(voice):raise ValueError('Activity reference duration differs')
+    blocks=[]
+    for region in regions:
+        first=round(region['start']*SR);last=min(len(voice),round(region['end']*SR))
+        width=min(round(.2*SR),last-first)
+        starts=list(range(first,last-width+1,round(.1*SR)))
+        if starts[-1]!=last-width:starts.append(last-width)
+        windows=[];excluded=[]
+        for start in starts:
+            activity_level=window_levels(detector[start:start+width])
+            voice_level=window_levels(voice[start:start+width])
+            if activity_level['fullband_dbfs']<gate_dbfs:
+                excluded.append({'start':start/SR,'end':(start+width)/SR,'activity_voice':activity_level});continue
+            music_level=window_levels(music[start:start+width])
+            windows.append({'start':start/SR,'end':(start+width)/SR,
+                            'voice':voice_level,'music':music_level,
+                            'activity_voice':activity_level,'speechband_active':activity_level['speechband_dbfs']>=band_gate_dbfs,
+                            'fullband_lead_db':voice_level['fullband_dbfs']-music_level['fullband_dbfs'],
+                            'speechband_lead_db':voice_level['speechband_dbfs']-music_level['speechband_dbfs']})
+        metrics={}
+        for field in ('fullband_lead_db','speechband_lead_db'):
+            values=[window[field] for window in windows if field=='fullband_lead_db' or window['speechband_active']]
+            metrics[field]={'minimum':min(values),'p10':float(np.percentile(values,10)),
+                            'median':float(np.median(values)),'below_target':sum(value<target_db for value in values)} if values else None
+        blocks.append({**region,'active_windows':len(windows),'excluded_quiet_windows':len(excluded),
+                       'excluded_quiet_window_details':excluded,
+                       'excluded_speechband_windows':sum(not window['speechband_active'] for window in windows),
+                       'statistics':metrics,'windows':windows})
+    return {'method':'Independent stereo RMS and rectangular-window DFT energy in300–3400Hz; no EQ applied to rendered stems.',
+            'window_ms':200,'hop_ms':100,'tail_window_anchored_to_region_end':True,
+            'voice_gate_fullband_dbfs':gate_dbfs,'voice_gate_speechband_dbfs':band_gate_dbfs,'target_lead_db':target_db,
+            'activity_reference':'Supplied normalized clean voice' if activity_voice is not None else 'Voice stem under measurement',
+            'blocks':blocks,'perceptual_listening':False}
+
+
+def phrase_floor(voice,music,regions,minimum_db=12.,target_lead_db=14.,anticipation_ms=120.,recovery_ms=300.,maximum_db=18.):
+    """Bound a held phrase floor by active-window p10/median, not breath-tail minima."""
+    calibration=voice_music_separation(voice,music,regions,target_db=target_lead_db)
+    reduction=np.zeros(len(voice))
+    calibrated=[]
+    for block in calibration['blocks']:
+        if not block['active_windows']:raise ValueError(f"No measurable voice in region {block['id']}")
+        measured=[value for value in block['statistics'].values() if value is not None]
+        weakest=min(value['minimum'] for value in measured)
+        required=max(minimum_db,*(10-value['p10'] for value in measured),*(target_lead_db-value['median'] for value in measured))
+        depth=min(maximum_db,required)
+        start=block['start'];end=block['end']
+        first=max(0,math.floor((start-anticipation_ms/1000)*SR))
+        last=min(len(voice),math.ceil((end+recovery_ms/1000)*SR)+1)
+        times=np.arange(first,last)/SR
+        attack=np.clip((times-start+anticipation_ms/1000)/(anticipation_ms/1000),0,1)
+        release=np.clip((times-end)/(recovery_ms/1000),0,1)
+        curve=depth*(.5-.5*np.cos(np.pi*attack))*(.5+.5*np.cos(np.pi*release))
+        reduction[first:last]=np.maximum(reduction[first:last],curve)
+        calibrated.append({'id':block['id'],'start':start,'end':end,'floor_db':depth,
+                           'requested_floor_db':required,'limited_by_maximum':required>maximum_db,
+                           'weakest_preduck_lead_db':weakest,'calibration_active_windows':block['active_windows']})
+    return reduction,{'minimum_floor_db':minimum_db,'maximum_floor_db':maximum_db,'target_median_lead_db':target_lead_db,'target_p10_lead_db':10.,
+                      'anticipation_ms':anticipation_ms,'recovery_ms':recovery_ms,
+                      'shape':'Half-cosine dB ramps; fixed floor throughout each final-timeline phrase; overlapping ramps use maximum, not sum.',
+                      'blocks':calibrated,'calibration':calibration}
+
+
+def sidechain(voice, preduck, threshold_db, ratio, knee_db, maximum_db, attack_ms, release_ms, hold_ms=0,
+              voice_regions=None,region_minimum_db=12.,region_target_lead_db=14.,region_maximum_db=18.):
     detector=rms_frames(voice)
     level_db=20*np.log10(np.maximum(detector,1e-12))
     over=level_db-threshold_db
@@ -121,6 +219,11 @@ def sidechain(voice, preduck, threshold_db, ratio, knee_db, maximum_db, attack_m
         reduction[index]=state
     positions=np.arange(len(reduction))*HOP
     sample_reduction=np.interp(np.arange(len(voice)),positions,reduction)
+    region_metrics=None
+    if voice_regions is not None:
+        floor,region_metrics=phrase_floor(voice,preduck,voice_regions,region_minimum_db,region_target_lead_db,maximum_db=region_maximum_db)
+        sample_reduction=np.maximum(sample_reduction,floor)
+        reduction=sample_reduction[positions]
     ducked=preduck*10**(-sample_reduction[:,None]/20)
     before_rms=rms_frames(preduck);after_rms=rms_frames(ducked)
     measurable=before_rms>1e-7
@@ -149,6 +252,11 @@ def sidechain(voice, preduck, threshold_db, ratio, knee_db, maximum_db, attack_m
     envelope={'hop_samples':HOP,'sample_rate':SR,'seconds':(positions/SR).tolist(),
               'voice_rms_dbfs':level_db.tolist(),'raw_target_reduction_db':raw_target.tolist(),'target_reduction_db':target.tolist(),
               'smoothed_reduction_db':reduction.tolist(),'measured_music_reduction_db':measured.tolist()}
+    if region_metrics is not None:
+        summary['voice_regions']=region_metrics
+        summary['maximum_reduction_db']=max(maximum_db,max(block['floor_db'] for block in region_metrics['blocks']))
+        summary['sidechain_curve_maximum_db']=maximum_db
+        summary['separation_before_fade_master']=voice_music_separation(voice,ducked,voice_regions)
     return ducked,summary,envelope
 
 
@@ -242,6 +350,11 @@ def main(argv=None):
     parser.add_argument('--profile',type=Path,default=ROOT/'config/video-style.json')
     parser.add_argument('--archive-track',type=Path)
     parser.add_argument('--source-assets-dir',type=Path)
+    parser.add_argument('--voice-regions',type=Path,help='Final voice EDL with blocks [{start,end}]; holds a calibrated music floor throughout each phrase.')
+    parser.add_argument('--region-minimum-db',type=float,default=12,help='Minimum phrase attenuation when --voice-regions is supplied; raised if measured separation needs it.')
+    parser.add_argument('--region-maximum-db',type=float,default=18,help='Maximum held phrase attenuation; reports any unmet statistical target without muting music further.')
+    parser.add_argument('--region-target-lead-db',type=float,default=14,help='Median voice lead target in200ms active windows; p10 target10dB, activity gates-32dBFS fullband/-42dBFS speechband.')
+    parser.add_argument('--voice-lufs',type=float,help='Optional constant clean-voice gain toward this LUFS target, capped at -3dBTP; never changes timing or compresses.')
     parser.add_argument('--video-name',default='video.mp4')
     parser.add_argument('--rights-note',required=True)
     parser.add_argument('--music-lufs',type=float,default=-23.5,help='Constant gain target before ducking; no music compressor/EQ.')
@@ -257,7 +370,8 @@ def main(argv=None):
     parser.add_argument('--voice-peak-db',type=float,default=-5.2,help='Voice-only limiter ceiling before adding music.')
     parser.add_argument('--fade-out',type=float,default=.4)
     args=parser.parse_args(argv)
-    values=[args.music_lufs,args.threshold_db,args.ratio,args.knee_db,args.max_reduction_db,args.attack_ms,args.release_ms,args.hold_ms,args.mix_gain_db,args.voice_peak_db,args.fade_out]
+    values=[args.music_lufs,args.threshold_db,args.ratio,args.knee_db,args.max_reduction_db,args.attack_ms,args.release_ms,args.hold_ms,args.mix_gain_db,args.voice_peak_db,args.fade_out,args.region_minimum_db,args.region_maximum_db,args.region_target_lead_db]
+    if args.voice_lufs is not None:values.append(args.voice_lufs)
     if not all(math.isfinite(value) for value in values):parser.error('Numerical parameters must be finite')
     if not -40<=args.music_lufs<=-12 or not -50<=args.threshold_db<=-8:parser.error('Invalid music or detector level')
     if not 1<args.ratio<=10 or not 1<=args.knee_db<=20 or not 0<args.max_reduction_db<=12:parser.error('Invalid compressor curve')
@@ -265,16 +379,21 @@ def main(argv=None):
     if not 0<=args.hold_ms<=250:parser.error('Detector hold must be between0 and250ms')
     if not -12<=args.mix_gain_db<=12 or not -12<=args.voice_peak_db<=-3:parser.error('Invalid voice-only gain or limiter ceiling')
     if not 0<=args.fade_out<=1:parser.error('Fadeout must be between0 and1second')
+    if not 0<=args.region_minimum_db<=args.region_maximum_db<=24 or not 10<=args.region_target_lead_db<=24:parser.error('Invalid phrase attenuation or voice lead target')
+    if args.voice_lufs is not None and not -30<=args.voice_lufs<=-12:parser.error('Voice loudness target must be between-30 and-12LUFS')
+    if args.voice_regions and args.mastering!='voice-only':parser.error('--voice-regions requires --mastering voice-only for final stem verification')
     if Path(args.video_name).name!=args.video_name or Path(args.video_name).suffix.lower()!='.mp4':parser.error('--video-name must be an MP4 basename')
     try:
         args.track,selection=resolve_track(args.track,args.profile)
         seconds,count=validate_durations(args.track,args.voice,args.video)
+        regions=load_voice_regions(args.voice_regions,seconds) if args.voice_regions else None
     except (ValueError,FileNotFoundError) as error:parser.error(str(error))
     if args.fade_out>=seconds:parser.error('Fadeout must be shorter than the video')
     if args.output_dir.resolve()==args.work_dir.resolve():parser.error('Delivery and work directories must differ')
     for path in (args.output_dir,args.work_dir):
         if path.exists() and (not path.is_dir() or any(path.iterdir())):parser.error(f'Output must be new or empty: {path}')
     hashes={'track':sha(args.track),'voice':sha(args.voice),'video':sha(args.video)}
+    region_hash=sha(args.voice_regions) if args.voice_regions else None
     source_video_packets=video_hash(args.video)
     stored_track=args.track
     if args.archive_track:
@@ -291,13 +410,29 @@ def main(argv=None):
     voice=pcm(args.voice)
     if len(voice)>count:raise RuntimeError('Decoded voice would be truncated')
     voice=np.pad(voice,((0,count-len(voice)),(0,0)))
+    voice_level={'mode':'unchanged','constant_gain_db':0.}
+    if args.voice_lufs is not None:
+        # Measure the actual aligned stereo stem: duplicating a mono source into
+        # two channels changes integrated LUFS even though per-channel RMS does not.
+        aligned_unscaled=work/'voz_alineada_sin_ganancia.wav';save(aligned_unscaled,voice)
+        voice_metrics=measure(aligned_unscaled,log=logs/'clean-voice-before-level.log')
+        requested_gain=args.voice_lufs-float(voice_metrics['input_i'])
+        voice_gain=min(requested_gain,-3-float(voice_metrics['input_tp']),
+                       20*math.log10(.95/max(float(np.max(np.abs(voice))),1e-12)))
+        if not math.isfinite(voice_gain):raise RuntimeError('Cannot normalize unmeasurable clean voice')
+        voice=voice*10**(voice_gain/20)
+        voice_level={'mode':'constant_gain_with_true_peak_headroom','constant_gain_db':voice_gain,
+                     'target_lufs':args.voice_lufs,'predicted_lufs':float(voice_metrics['input_i'])+voice_gain,
+                     'true_peak_ceiling_db':-3,'limited_by_headroom':voice_gain<requested_gain-1e-6,
+                     'measurement_source':str(aligned_unscaled.resolve()),'input_metrics':voice_metrics}
     save(work/'voz_alineada.wav',voice)
     excerpt_metrics=measure(excerpt)
     gain_db=args.music_lufs-float(excerpt_metrics['input_i'])
     preduck=track*10**(gain_db/20)
     save(work/'musica_preduck.wav',preduck)
     ducked,duck_metrics,envelope=sidechain(voice,preduck,args.threshold_db,args.ratio,args.knee_db,
-                                         args.max_reduction_db,args.attack_ms,args.release_ms,args.hold_ms)
+                                         args.max_reduction_db,args.attack_ms,args.release_ms,args.hold_ms,
+                                         regions,args.region_minimum_db,args.region_target_lead_db,args.region_maximum_db)
     save(work/'musica_postduck_sin_fade.wav',ducked)
     write(work/'envolvente-ducking.json',envelope);write(work/'mediciones-ducking.json',duck_metrics)
     fade=np.ones(count)
@@ -318,6 +453,15 @@ def main(argv=None):
         master_metrics=normalize(raw,master,-14,-2.7,logs)
         mastering_method={'mode':'two_pass_loudnorm','target_lufs':-14,'peak_ceiling_dbtp':-2.7,
                           'note':'linear requested; FFmpeg may use dynamic normalization when peak/headroom requires it.'}
+    final_separation=None
+    if regions is not None:
+        final_separation=voice_music_separation(pcm(work/'voz_final.wav'),pcm(work/'musica_final.wav'),regions,activity_voice=voice)
+        final_separation['targets']={'p10_minimum_db':10.,'median_minimum_db':args.region_target_lead_db,
+                                     'isolated_window_minimum_is_not_acceptance_threshold':True}
+        final_separation['checks_passed']=all(block['active_windows']>0 and
+            all(value is not None and value['p10']>=10 and value['median']>=args.region_target_lead_db
+                for value in block['statistics'].values()) for block in final_separation['blocks'])
+        write(work/'separacion-voz-musica-final.json',final_separation)
     master_mp3=music_dir/'master.mp3'
     ffmpeg('-v','error','-n','-i',master,'-c:a','libmp3lame','-b:a','256k',master_mp3)
     video=out/args.video_name
@@ -345,7 +489,7 @@ def main(argv=None):
                           'constant_gain_db':gain_db,'preduck_lufs_target':args.music_lufs},
             'ducking':duck_metrics,'pre_master_uniform_gain':pre_master_gain,
             'voice_edit':{'speed':1,'cuts':0,'pitch_change':False,'padding_only_at_end_samples':count-round(duration(args.voice)*SR),
-                          'peak_control_before_music_sum':args.mastering=='voice-only'},
+                          'peak_control_before_music_sum':args.mastering=='voice-only','level':voice_level},
             'master_metrics':master_metrics,'mastering_method':mastering_method,'encoded_metrics':encoded_metrics,
             'editing_order':{'supplied_picture_and_voice_treated_as_final':True,'clean_voice_review':'operator_required',
                              'music_added_over_supplied_timeline':True,
@@ -357,6 +501,12 @@ def main(argv=None):
             'work_files':{name:str((work/name).resolve()) for name in ('track_desde_cero.wav','voz_alineada.wav','musica_preduck.wav','musica_postduck_sin_fade.wav','musica_postduck.wav','envolvente-ducking.json','mediciones-ducking.json')},
             'limitations':['Gain measurements do not certify audible comfort or absence of perceived pumping.','Mastering and AAC encoding change samples, but no narration timing/content or image packets are edited.']}
     if args.mastering=='voice-only':result['work_files'].update(mastering_method['stems'])
+    if regions is not None:
+        result['voice_regions']={'source':str(args.voice_regions.resolve()),'sha256':region_hash,
+                                 'coordinates':'Final timeline start/end; source coordinates are never used for music edits.'}
+        result['final_voice_music_separation']=final_separation
+        result['work_files']['separacion-voz-musica-final.json']=str((work/'separacion-voz-musica-final.json').resolve())
+        if sha(args.voice_regions)!=region_hash:raise RuntimeError('Voice regions changed during rendering')
     result['checks']['no_source_edits']=hashes=={'track':sha(args.track),'voice':sha(args.voice),'video':sha(args.video)}
     if not result['checks']['no_source_edits']:raise RuntimeError('An input changed during rendering')
     write(work/'procedencia-y-mezcla.json',result);write(music_dir/'procedencia-y-mezcla.json',result)

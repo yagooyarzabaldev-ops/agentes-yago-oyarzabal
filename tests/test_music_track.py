@@ -111,6 +111,69 @@ class MusicTrackTests(unittest.TestCase):
         self.assertLess(held['smoothed_reduction_db'][-1],.15,'Long phrase pauses must still recover')
         self.assertLessEqual(summary['measured_maximum_db'],4.51)
 
+    def test_regions_anticipate_hold_syllable_gaps_and_fully_recover(self):
+        rate=self.module.SR;t=np.arange(3*rate)/rate
+        music=np.column_stack((.08*np.sin(2*np.pi*700*t),.08*np.sin(2*np.pi*900*t)))
+        source=.25*np.sin(2*np.pi*1100*t)*((t>=.6)&(t<1.8))*(((t-.6)%.24)<.14)
+        voice=np.column_stack((source,source));original=voice.copy()
+        regions=[{'id':'phrase','start':.6,'end':1.8}]
+        floor,calibration=self.module.phrase_floor(voice,music,regions)
+        depth=calibration['blocks'][0]['floor_db']
+        self.assertEqual(floor[round(.48*rate)],0)
+        self.assertAlmostEqual(floor[round(.54*rate)],depth/2,places=8)
+        np.testing.assert_allclose(floor[round(.6*rate):round(1.8*rate)+1],depth,atol=1e-10)
+        self.assertAlmostEqual(floor[round(1.95*rate)],depth/2,places=8)
+        self.assertEqual(floor[round(2.1*rate)],0)
+        ducked,summary,_=self.module.sidechain(voice,music,-28,2,8,6,20,280,voice_regions=regions)
+        np.testing.assert_array_equal(voice,original)
+        inside=slice(round(.6*rate),round(1.8*rate))
+        np.testing.assert_allclose(ducked[inside],music[inside]*10**(-depth/20),atol=1e-12)
+        self.assertGreaterEqual(summary['separation_before_fade_master']['blocks'][0]['statistics']['fullband_lead_db']['minimum'],13.99)
+        # The same music samples remain in order, including sample zero and gaps.
+        self.assertEqual(len(ducked),len(music))
+        np.testing.assert_array_equal(ducked[:round(.48*rate)],music[:round(.48*rate)])
+
+    def test_phrase_calibration_protects_speech_band_not_only_overall_rms(self):
+        rate=self.module.SR;t=np.arange(2*rate)/rate
+        spoken=.3*np.sin(2*np.pi*100*t)+.026*np.sin(2*np.pi*1000*t)
+        voice=np.column_stack((spoken,spoken))
+        song=.04*np.sin(2*np.pi*1000*t);music=np.column_stack((song,song))
+        regions=[{'id':'low_voice','start':.3,'end':1.4}]
+        before=self.module.voice_music_separation(voice,music,regions)['blocks'][0]['statistics']
+        self.assertGreater(before['fullband_lead_db']['minimum'],16)
+        self.assertLess(before['speechband_lead_db']['minimum'],-3)
+        floor,calibration=self.module.phrase_floor(voice,music,regions)
+        self.assertGreater(calibration['blocks'][0]['floor_db'],17)
+        after=self.module.voice_music_separation(voice,music*10**(-floor[:,None]/20),regions)
+        self.assertAlmostEqual(after['blocks'][0]['statistics']['speechband_lead_db']['minimum'],14,places=7)
+
+    def test_phrase_floor_caps_attenuation_and_reports_low_band_exclusion(self):
+        rate=self.module.SR;t=np.arange(2*rate)/rate
+        voice_signal=.06*np.sin(2*np.pi*1000*t)
+        voice=np.column_stack((voice_signal,voice_signal))
+        song=.3*np.sin(2*np.pi*1000*t);music=np.column_stack((song,song))
+        regions=[{'id':'loud_song','start':.2,'end':1.7}]
+        _,calibration=self.module.phrase_floor(voice,music,regions)
+        self.assertEqual(calibration['blocks'][0]['floor_db'],18)
+        self.assertTrue(calibration['blocks'][0]['limited_by_maximum'])
+        # Keep the activity decision tied to the normalized clean reference,
+        # even when final mastering raises the whole mix by a constant amount.
+        voice[round(.6*rate):round(.8*rate)]=.04*np.sin(2*np.pi*100*t[round(.6*rate):round(.8*rate),None])
+        report=self.module.voice_music_separation(voice*2,music*2,regions,activity_voice=voice)
+        self.assertGreater(report['blocks'][0]['excluded_speechband_windows'],0)
+        self.assertIsNotNone(report['blocks'][0]['statistics']['speechband_lead_db'])
+
+    def test_voice_regions_use_final_coordinates_and_reject_invalid_edl(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'edl.json'
+            path.write_text(json.dumps({'blocks':[{'id':'one','start':1,'end':2,'source_start':20,'source_end':21}]}),encoding='utf-8')
+            self.assertEqual(self.module.load_voice_regions(path,3),[{'id':'one','start':1.,'end':2.}])
+            for blocks in ([{'start':0,'end':float('nan')}],
+                           [{'start':0,'end':2},{'start':1,'end':3}],
+                           [{'start':2,'end':4}]):
+                path.write_text(json.dumps({'blocks':blocks}),encoding='utf-8')
+                with self.assertRaises(ValueError):self.module.load_voice_regions(path,3)
+
     @unittest.skipUnless(shutil.which('ffmpeg'),'Local FFmpeg unavailable')
     def test_fixed_peak_master_keeps_alignment_and_stable_nonpeak_gain(self):
         with tempfile.TemporaryDirectory() as folder:
