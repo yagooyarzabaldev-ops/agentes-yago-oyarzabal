@@ -1,6 +1,8 @@
 # Ejecutor local del portal de reels
 
-La instrucción de Yago del 22/11/2026 permite un reel por cuenta por día sin aprobación humana de guion ni video. Para estos pedidos reemplaza los pasos de aprobación del flujo editorial anterior. El límite diario se decide en Sites, en la zona horaria Argentina; el ejecutor no inventa ni reinicia cupos.
+La instrucción de Yago del 28/11/2026 fija el límite en **3 videos por cuenta por día**, con renovación a medianoche de Argentina. Se conserva la entrega sin aprobación humana de guion ni video autorizada el 22/11/2026. Para estos pedidos reemplaza los pasos de aprobación del flujo editorial anterior. El límite diario se decide en Sites; el ejecutor no inventa ni reinicia cupos.
+
+El cupo se consume al enviar un pedido válido, no al guardar un borrador. La reserva y el cambio de estado son una transacción; los envíos simultáneos no pueden superar tres. Cada pedido consume una sola plaza y las reanudaciones no consumen otra. Los pedidos previos conservan su consumo original. La sesión informa enviados, disponibles y próxima renovación; el formulario actualiza el contador al enviar, volver al formulario, recuperar el foco y llegar a medianoche. La política compartida del Site está en `lib/quota-policy.mjs`.
 
 El frontend y backend del portal están en `sites/reel-portal/`, un repositorio independiente de Sites con versiones publicadas. El repositorio padre versiona el conector, el ejecutor, contratos y pruebas; excluye ese checkout para evitar un submódulo accidental y la configuración privada `.openai/hosting.json`. La conexión desplegada se conserva únicamente en `runtime/portal.private.json`.
 
