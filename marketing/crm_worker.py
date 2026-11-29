@@ -78,7 +78,8 @@ def private_carousel_snapshot(package):
 class CrmWorker:
     def __init__(self, portal=None, root=None, *, resolver=None, executor=run_codex,
                  source_validator=validate_source_review, output_validator=validate_production,
-                 publisher_factory=publisher_for, audio_reviewer=review_reference_audio, asset_reviewer=None):
+                 publisher_factory=publisher_for, audio_reviewer=review_reference_audio, asset_reviewer=None,
+                 asset_review_validator=None):
         self.root = Path(root or ROOT).resolve()
         self.portal = portal or CrmPortal(root=self.root)
         self.options = self.portal.options
@@ -91,6 +92,7 @@ class CrmWorker:
         self.publisher_factory = publisher_factory
         self.audio_reviewer = audio_reviewer
         self.asset_reviewer = asset_reviewer
+        self.asset_review_validator = asset_review_validator
         self.worker_id = uuid.uuid4().hex
         self.pid = os.getpid()
         self.process_identity = process_probe(self.pid)[1]
@@ -117,6 +119,9 @@ class CrmWorker:
         current = self.portal.get(expected['id'])['job']
         if (current.get('runId') != run_id or current.get('state') not in states
                 or current.get('organizationId') != self.portal.organization
+                or current.get('chatId') != expected.get('chatId')
+                or current.get('messageId') != expected.get('messageId')
+                or current.get('referenceEvidence') != expected.get('referenceEvidence')
                 or current.get('instagramUrl') != expected.get('instagramUrl')
                 or current.get('sourceType', 'instagram') != expected.get('sourceType', 'instagram')
                 or current.get('requestedFormat') != expected.get('requestedFormat')
@@ -267,78 +272,255 @@ class CrmWorker:
                     or source and (file_digest(workspace / 'source.json') != source_manifest_sha
                                    or file_digest(workspace / 'source-review.json') != review_sha)):
                 raise AppError('Las entradas cambiaron durante la producción CRM.')
-            original_assets_review = None
-            try:
-                paths, output_evidence = self.output_validator(workspace, kind)
-            except AppError as error:
-                if kind != 'reel' or getattr(error, 'code', '') != 'review_pending':
-                    raise
-                # Antes de consumir revisión audiovisual completa, acreditar las fuentes
-                # autorizadas y su aparición real en el export. needs_material no entra aquí.
-                original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
-                from .perceptual_review import review_workspace
-                with activity(self.root, '11-control-calidad', 'Revisión completa del reel CRM exportado', job_id=job_id, source='local_command'):
-                    review_workspace(workspace, config=Config(root=self.root))
-                paths, output_evidence = self.output_validator(workspace, kind)
-            if kind == 'reel':
-                if original_assets_review is None:
-                    original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
-                self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
-                if file_digest(paths['reel']) != original_assets_review['video_sha256']:
-                    raise AppError('El MP4 exportado ya no coincide con la revisión de originales.')
-                output_evidence = {**output_evidence, 'originalAssetsReview': original_assets_review,
-                                   'originalAssetsReviewSha256': original_assets_review['receipt_sha256']}
-            package = publication_package(self.options, kind, paths)
-            snap = (private_carousel_snapshot(package) if kind == 'carousel' else
-                    self.publisher_factory(package, receipt_path.parent / 'publication/state.json').snapshot())
-            package_path = receipt_path.parent / 'publication/package.json'
-            write_json(package_path, package)
-            record.update(state='verified', outputEvidence=output_evidence,
-                          paths={key: [str(p) for p in path] if isinstance(path, list) else str(path) for key, path in paths.items()},
-                          publicationFingerprint=snap['fingerprint'], package=str(package_path),
-                          package_sha256=file_digest(package_path))
-            write_json(receipt_path, record)
-            job = self.guard(job, run_id, ('producing',))
-            if kind == 'reel':
-                # Comprobar también después de preparar el paquete y consultar el estado remoto.
-                self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
-                if file_digest(paths['reel']) != original_assets_review['video_sha256']:
-                    raise AppError('El MP4 cambió antes de la carga; se conserva sin entregar.')
-            asset_id = self.portal.upload(job_id, run_id, kind, paths[kind], output_evidence['sha256'])
-            thumbnail = (self.portal.upload(job_id, run_id, 'thumbnail', paths['thumbnail'], file_digest(paths['thumbnail']))
-                         if kind == 'reel' else None)
-            body = {'kind': kind, 'assetId': asset_id, 'localJob': 'crm:' + job_id,
-                    'evidence': {'source': source_evidence, 'output': {key: output_evidence[key] for key in ('sha256', 'visualReview', 'audioReview', 'items') if key in output_evidence}},
-                    'caption': Path(paths['copy']).read_text(encoding='utf-8-sig').strip(),
-                    'publicationTarget': {'platform': 'instagram', 'username': snap['username']},
-                    'publicationFingerprint': snap['fingerprint']}
-            if kind == 'carousel':
-                body['publicationSupported'] = False
-                body['items'] = [{'index': index, 'kind': 'image', 'sha256': file_digest(path),
-                                  'assetId': self.portal.upload(job_id, run_id, 'image', path, file_digest(path))}
-                                 for index, path in enumerate(paths['items'])]
-            if thumbnail:
-                body['thumbnailId'] = thumbnail
-            record.update(state='delivery_pending', result=body)
-            write_json(receipt_path, record)
-            job = self.operation(job, 'result', run_id, **body)
-            if job['state'] != 'ready':
-                raise AppError('Reels no confirmó la entrega CRM.')
-            record.update(state='ready', ready_at=now())
-            write_json(receipt_path, record)
-            return {'id': job_id, 'state': 'ready', 'kind': kind}
+            return self.finish_production(job, record, receipt_path)
         except Exception as error:
-            # A lost delivery response is reconciled by read before notifying failure.
-            if record.get('state') == 'delivery_pending':
-                try:
-                    current = self.portal.get(job_id)['job']
-                    if current.get('state') == 'ready' and current.get('result', {}).get('assetId') == record['result']['assetId']:
-                        record.update(state='ready', ready_at=now())
-                        write_json(receipt_path, record)
-                        return {'id': job_id, 'state': 'ready', 'kind': record['kind']}
-                except Exception:
-                    pass
-            return self.fail(job, run_id, record, receipt_path, error, stage)
+            return self.production_failure(job, record, receipt_path, error, stage)
+
+    def production_failure(self, job, record, receipt_path, error, stage):
+        # A lost delivery response is reconciled by read, without repeating an upload.
+        if record.get('state') == 'delivery_pending':
+            try:
+                current = self.portal.get(job['id'])['job']
+                if (current.get('state') == 'ready' and current.get('runId') == record['runId']
+                        and current.get('organizationId') == self.portal.organization
+                        and current.get('result', {}).get('assetId') == record['result']['assetId']):
+                    record.update(state='ready', ready_at=now())
+                    write_json(receipt_path, record)
+                    return {'id': job['id'], 'state': 'ready', 'kind': record['kind']}
+            except Exception:
+                pass
+        return self.fail(job, record['runId'], record, receipt_path, error, stage)
+
+    def finish_production(self, job, record, receipt_path, *, original_assets_review=None, verify_inputs=None):
+        """One reviewed delivery boundary for new production and explicit adoption."""
+        job_id, run_id, kind = job['id'], record['runId'], record['kind']
+        workspace, source_evidence = Path(record['workspace']), record['sourceEvidence']
+        if verify_inputs:
+            verify_inputs()
+        try:
+            paths, output_evidence = self.output_validator(workspace, kind)
+        except AppError as error:
+            if kind != 'reel' or getattr(error, 'code', '') != 'review_pending':
+                raise
+            # Antes de consumir revisión audiovisual completa, acreditar las fuentes
+            # autorizadas y su aparición real en el export. needs_material no entra aquí.
+            if original_assets_review is None:
+                original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
+            if verify_inputs:
+                verify_inputs()
+            job = self.guard(job, run_id, ('producing',))
+            from .perceptual_review import review_workspace
+            with activity(self.root, '11-control-calidad', 'Revisión completa del reel CRM exportado', job_id=job_id, source='local_command'):
+                review_workspace(workspace, config=Config(root=self.root))
+            paths, output_evidence = self.output_validator(workspace, kind)
+        if verify_inputs:
+            verify_inputs()
+        if kind == 'reel':
+            if original_assets_review is None:
+                original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
+            self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
+            if file_digest(paths['reel']) != original_assets_review['video_sha256']:
+                raise AppError('El MP4 exportado ya no coincide con la revisión de originales.')
+            output_evidence = {**output_evidence, 'originalAssetsReview': original_assets_review,
+                               'originalAssetsReviewSha256': original_assets_review['receipt_sha256']}
+        package = publication_package(self.options, kind, paths)
+        snap = (private_carousel_snapshot(package) if kind == 'carousel' else
+                self.publisher_factory(package, receipt_path.parent / 'publication/state.json').snapshot())
+        package_path = receipt_path.parent / 'publication/package.json'
+        write_json(package_path, package)
+        record.update(state='verified', outputEvidence=output_evidence,
+                      paths={key: [str(p) for p in path] if isinstance(path, list) else str(path) for key, path in paths.items()},
+                      publicationFingerprint=snap['fingerprint'], package=str(package_path),
+                      package_sha256=file_digest(package_path))
+        write_json(receipt_path, record)
+        job = self.guard(job, run_id, ('producing',))
+        if verify_inputs:
+            verify_inputs()
+            job = self.guard(job, run_id, ('producing',))
+        if kind == 'reel':
+            # Comprobar también después de preparar el paquete y consultar el estado remoto.
+            self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
+            if file_digest(paths['reel']) != original_assets_review['video_sha256']:
+                raise AppError('El MP4 cambió antes de la carga; se conserva sin entregar.')
+        asset_id = self.portal.upload(job_id, run_id, kind, paths[kind], output_evidence['sha256'])
+        thumbnail = (self.portal.upload(job_id, run_id, 'thumbnail', paths['thumbnail'], file_digest(paths['thumbnail']))
+                     if kind == 'reel' else None)
+        body = {'kind': kind, 'assetId': asset_id, 'localJob': 'crm:' + job_id,
+                'evidence': {'source': source_evidence, 'output': {key: output_evidence[key] for key in ('sha256', 'visualReview', 'audioReview', 'items') if key in output_evidence}},
+                'caption': Path(paths['copy']).read_text(encoding='utf-8-sig').strip(),
+                'publicationTarget': {'platform': 'instagram', 'username': snap['username']},
+                'publicationFingerprint': snap['fingerprint']}
+        if kind == 'carousel':
+            body['publicationSupported'] = False
+            body['items'] = [{'index': index, 'kind': 'image', 'sha256': file_digest(path),
+                              'assetId': self.portal.upload(job_id, run_id, 'image', path, file_digest(path))}
+                             for index, path in enumerate(paths['items'])]
+        if thumbnail:
+            body['thumbnailId'] = thumbnail
+        record.update(state='delivery_pending', result=body)
+        write_json(receipt_path, record)
+        job = self.operation(job, 'result', run_id, **body)
+        if job['state'] != 'ready':
+            raise AppError('Reels no confirmó la entrega CRM.')
+        record.update(state='ready', ready_at=now())
+        write_json(receipt_path, record)
+        return {'id': job_id, 'state': 'ready', 'kind': kind}
+
+    def validate_saved_assets(self, workspace, report, fingerprint):
+        validator = self.asset_review_validator
+        if validator is None:
+            from .crm_asset_review import validate_saved_reel_assets
+            validator = validate_saved_reel_assets
+        verified = validator(workspace, report, config=Config(root=self.root), expected_input_fingerprint=fingerprint)
+        if verified != report:
+            raise AppError('La revisión guardada de originales cambió de identidad.')
+        self.assert_asset_review(report, workspace, fingerprint, file_digest(workspace / 'output/reel.mp4'))
+
+    @staticmethod
+    def same_adoption_request(parent, child):
+        keys = ('organizationId', 'chatId', 'sourceType', 'instagramUrl', 'instructions', 'requestedFormat')
+        if (any(key not in parent or key not in child or parent[key] != child[key] for key in keys)
+                or parent['sourceType'] != 'instagram' or parent['requestedFormat'] not in ('auto', 'reel')
+                or not parent['chatId'] or not parent['instagramUrl']):
+            raise AppError('El hijo no conserva exactamente la organización, chat y solicitud de origen.')
+
+    @staticmethod
+    def no_prior_delivery(job):
+        if any(job.get(key) for key in ('result', 'publication', 'publishRequestId', 'publicationFingerprint', 'package')):
+            raise AppError('No se adopta un pedido que ya tiene entrega o autorización de publicación.')
+
+    @staticmethod
+    def adoption_reference(evidence):
+        # Site deliberately persists only this exact reel reference contract.
+        # Acquisition/provenance fields remain checked in full against the host receipt.
+        if evidence.get('kind') != 'reel':
+            raise AppError('Esta recuperación sólo admite una referencia reel ya analizada.')
+        fields = ('url', 'kind', 'sha256', 'visualReview', 'framesAnalyzed', 'hasAudio')
+        return {**{key: evidence[key] for key in fields}, 'audioReview': evidence.get('audioReview') is True}
+
+    def adoption_source(self, source_id, child, expected_sha):
+        path = self.receipt(source_id)
+        parent = load_json(path)
+        previous = self.portal.get(source_id)['job']
+        self.no_prior_delivery(parent)
+        self.no_prior_delivery(parent.get('job', {}))
+        self.no_prior_delivery(previous)
+        if (parent.get('id') != source_id or parent.get('state') != 'failed' or parent.get('stage') != 'producing'
+                or parent.get('kind') != 'reel' or parent.get('adoption')
+                or previous.get('id') != source_id or previous.get('state') not in ('failed', 'canceled')
+                or previous.get('format') != 'reel' or previous.get('organizationId') != self.portal.organization
+                or previous.get('state') == 'failed' and previous.get('runId') != parent.get('runId')
+                or list(path.parent.glob('upload-*.json')) or (path.parent / 'publication').exists()):
+            raise AppError('El origen no es un reel fallido antes de cualquier entrega o publicación.')
+        self.same_adoption_request(parent.get('job', {}), previous)
+        self.same_adoption_request(previous, child)
+        if source_id == child.get('id') or previous.get('messageId') == child.get('messageId'):
+            raise AppError('La recuperación requiere un hijo con otro mensaje de origen.')
+        workspace = safe_target(path.parent, 'production')
+        if Path(parent.get('workspace', '')).resolve() != workspace.resolve():
+            raise AppError('El workspace guardado no pertenece al padre.')
+        brief = load_json(safe_target(workspace, 'brief.json'))
+        fingerprint = parent.get('input_fingerprint')
+        if (brief.get('id') != source_id or brief.get('run_id') != parent.get('runId')
+                or brief.get('organizationId') != self.portal.organization
+                or brief.get('channel') != 'crm' or brief.get('format') != 'reel'
+                or brief.get('input_fingerprint') != fingerprint or brief_fingerprint(brief) != fingerprint
+                or brief.get('source_review_sha256') != file_digest(safe_target(workspace, 'source-review.json'))
+                or file_digest(safe_target(workspace, 'output/reel.mp4')) != expected_sha):
+            raise AppError('Las entradas o el MP4 ya no coinciden con el recibo fallido.')
+        source = load_json(safe_target(workspace, 'source.json'))
+        if brief.get('source') != {key: source[key] for key in ('url', 'kind', 'sha256')}:
+            raise AppError('La referencia del brief cambió desde la producción.')
+        _, evidence = self.source_validator(workspace, require_result=False)
+        if (evidence != parent.get('sourceEvidence') or evidence.get('url') != previous.get('instagramUrl')
+                or self.adoption_reference(evidence) != previous.get('referenceEvidence')):
+            raise AppError('La evidencia de origen ya no corresponde al pedido fallido.')
+        report = parent.get('originalAssetsReview')
+        self.validate_saved_assets(workspace, report, fingerprint)
+        return parent, workspace, report
+
+    def adopt_review(self, source_id, target_id, expected_sha):
+        """Explicit operator-only adoption; never called by the queue or a retry loop."""
+        source_id, target_id = validate_id(source_id), validate_id(target_id)
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64 or any(c not in '0123456789abcdef' for c in expected_sha):
+            raise AppError('La adopción exige el SHA-256 exacto del MP4.')
+        with self.store.lock('crm-worker'):
+            return self._adopt_review(source_id, target_id, expected_sha)
+
+    def _adopt_review(self, source_id, target_id, expected_sha):
+        target_path = self.receipt(target_id)
+        child = self.portal.get(target_id)['job']
+        if target_path.exists():
+            prior = load_json(target_path)
+            adoption = prior.get('adoption', {})
+            local_export = safe_target(self.receipt(source_id).parent, 'production/output/reel.mp4')
+            # An identical completed command is an observation, never another delivery.
+            if (adoption.get('sourceId') == source_id and adoption.get('video_sha256') == expected_sha
+                    and prior.get('state') == 'ready' and child.get('state') == 'ready'
+                    and child.get('organizationId') == self.portal.organization and child.get('runId') == prior.get('runId')
+                    and child.get('result', {}).get('assetId') == prior.get('result', {}).get('assetId')
+                    and child.get('result', {}).get('sha256') == expected_sha
+                    and prior.get('outputEvidence', {}).get('sha256') == expected_sha
+                    and local_export.is_file() and file_digest(local_export) == expected_sha):
+                self.same_adoption_request(prior.get('job', {}), child)
+                return {'id': target_id, 'state': 'ready', 'kind': 'reel', 'alreadyAdopted': True}
+            raise AppError('El hijo ya tiene un intento registrado; no se repite una revisión o carga incierta.')
+        self.no_prior_delivery(child)
+        if (child.get('id') != target_id or child.get('state') != 'received' or child.get('runId')
+                or child.get('referenceEvidence') or child.get('organizationId') != self.portal.organization
+                or child.get('format') != child.get('requestedFormat')
+                or list(target_path.parent.glob('upload-*.json')) or (target_path.parent / 'publication').exists()):
+            raise AppError('El destino debe ser un hijo recibido sin ejecución, entrega ni cargas anteriores.')
+        parent, workspace, report = self.adoption_source(source_id, child, expected_sha)
+        source_path = self.receipt(source_id)
+        frozen = [source_path, safe_target(source_path.parent, 'production-assets.json')]
+        for name in ('brief.json', 'source.json', 'source-review.json', 'output/reel.mp4', 'output/plan.json',
+                     'output/guion.txt', 'output/copy.txt', 'output/portada.png', 'output/portada.jpg'):
+            frozen.append(safe_target(workspace, name))
+        if (workspace / 'source-audio-review.json').is_file():
+            frozen.append(safe_target(workspace, 'source-audio-review.json'))
+        refs = [{'path': str(path), 'sha256': file_digest(path)} for path in frozen]
+        run_id = 'crm_adopt_' + uuid.uuid4().hex
+        record = {'id': target_id, 'runId': run_id, 'state': 'claim_pending', 'created_at': now(), 'kind': 'reel',
+                  'job': child, 'workspace': str(workspace), 'input_fingerprint': parent['input_fingerprint'],
+                  'sourceEvidence': parent['sourceEvidence'], 'originalAssetsReview': report,
+                  'adoption': {'version': 1, 'sourceId': source_id, 'sourceRunId': parent['runId'],
+                               'video_sha256': expected_sha, 'inputs': refs, 'requested_at': now()}}
+        write_json(target_path, record)
+        # Preserve the failure and pre-review declarations before the legitimate reviewer updates QA/result.
+        backups = []
+        for name, original in (('production.json', source_path), ('QA.json', workspace / 'output/QA.json'),
+                               ('result.json', workspace / 'result.json')):
+            backup = safe_target(target_path.parent, 'adoption-source/' + name)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            if backup.exists():
+                raise AppError('La copia de procedencia ya existe; no se sobrescribe.')
+            shutil.copyfile(original, backup)
+            sha = file_digest(original)
+            if file_digest(backup) != sha:
+                raise AppError('La copia de procedencia no conserva el archivo original.')
+            backups.append({'path': str(backup), 'sha256': sha})
+        record['adoption']['backups'] = backups
+        write_json(target_path, record)
+        def verify_inputs():
+            for ref in refs:
+                if file_digest(ref['path']) != ref['sha256']:
+                    raise AppError('Una entrada adoptada cambió durante la recuperación.')
+            self.adoption_source(source_id, child, expected_sha)
+        job = child
+        try:
+            verify_inputs()
+            job = self.operation(child, 'claim', run_id)
+            job = self.guard(child, run_id, ('resolving',))
+            job = self.operation(job, 'update', run_id, state='analyzing')
+            job = self.operation(job, 'update', run_id, state='producing', format='reel',
+                                 referenceEvidence=parent['sourceEvidence'], localJob='crm:' + target_id)
+            job = self.guard({**child, 'referenceEvidence': self.adoption_reference(parent['sourceEvidence'])}, run_id, ('producing',))
+            record.update(state='producing', job=job)
+            write_json(target_path, record)
+            return self.finish_production(job, record, target_path, original_assets_review=report, verify_inputs=verify_inputs)
+        except Exception as error:
+            return self.production_failure(job, record, target_path, error, 'producing')
 
     def publish_one(self, candidate):
         if candidate.get('result', {}).get('publicationSupported') is False or candidate.get('result', {}).get('kind') == 'carousel':
@@ -546,9 +728,21 @@ def stop(root=ROOT):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('check', 'start', 'stop', 'status', 'run', 'once'))
+    parser.add_argument('action', choices=('check', 'start', 'stop', 'status', 'run', 'once', 'adopt-review'))
+    parser.add_argument('--from', dest='source_id')
+    parser.add_argument('--to', dest='target_id')
+    parser.add_argument('--sha256', dest='video_sha256')
     args = parser.parse_args(argv)
+    adoption_args = (args.source_id, args.target_id, args.video_sha256)
+    if args.action == 'adopt-review' and not all(adoption_args):
+        parser.error('adopt-review requiere --from, --to y --sha256.')
+    if args.action != 'adopt-review' and any(adoption_args):
+        parser.error('--from, --to y --sha256 sólo corresponden a adopt-review.')
     try:
+        if args.action == 'adopt-review':
+            result = CrmWorker().adopt_review(*adoption_args)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get('state') == 'ready' else 1
         if args.action in ('run', 'once'):
             CrmWorker().run(once=args.action == 'once')
             return 0
