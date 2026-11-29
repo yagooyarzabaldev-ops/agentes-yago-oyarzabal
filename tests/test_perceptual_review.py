@@ -1,11 +1,14 @@
 """Provider/media doubles only: these fixtures never attest to real perception."""
 import copy
+import base64
+from array import array
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 import urllib.error
+import wave
 from unittest.mock import patch
 
 from marketing.config import Config
@@ -109,6 +112,8 @@ class PerceptualReviewTests(unittest.TestCase):
         self.assertEqual(route, '/chat/completions')
         self.assertEqual(payload['modalities'], ['text'])
         self.assertFalse(payload['store'])
+        self.assertEqual(payload['messages'][0], {'role': 'system', 'content': review.AUDIO_SYSTEM})
+        self.assertNotEqual(review.AUDIO_SYSTEM, review.SYSTEM)
         content = payload['messages'][1]['content']
         import base64
         self.assertEqual(base64.b64decode(content[1]['input_audio']['data']), b'whole AAC decoded PCM fixture')
@@ -128,6 +133,7 @@ class PerceptualReviewTests(unittest.TestCase):
         self.assertEqual(self.calls[1][1]['model'], 'gpt-5.4')
         self.assertEqual(self.calls[1][1]['reasoning'], {'effort': 'medium'})
         self.assertEqual(self.calls[1][1]['max_output_tokens'], 12000)
+        self.assertEqual(self.calls[1][1]['input'][0], {'role': 'system', 'content': review.SYSTEM})
         self.assertEqual(review._read(self.workspace / 'result.json')['status'], 'ready')
         qa = review._read(self.workspace / 'output/QA.json')
         self.assertEqual(qa['perceptual_review']['listening'], 'performed')
@@ -490,6 +496,81 @@ class PerceptualReviewTests(unittest.TestCase):
             with self.assertRaises(review.PerceptualReviewError):
                 review._evaluate(value, 0, 6, ['s1', 's2'], 's2', ['s1'])
 
+    def inline_caption_plan(self, count=30):
+        return {'duration_seconds': count * 2, 'recreation_label': 'Recreación visual',
+                'scenes': [{'id': f's{i + 1}', 'start': i * 2, 'end': (i + 1) * 2,
+                            'text': f'Texto de la escena {i + 1}', 'title': f'Título {i + 1}',
+                            'stage': f'Etapa {i + 1}'} for i in range(count)]}
+
+    def test_context_derives_all_explicit_inline_overlays_with_provenance_without_mutating_plan(self):
+        plan = self.inline_caption_plan()
+        original = copy.deepcopy(plan)
+        context = review._scene_context(plan, plan['scenes'], 0, 60)
+        self.assertEqual(len(context), 30)
+        for scene, item in zip(plan['scenes'], context):
+            captions = item['editorial_captions']
+            self.assertEqual([c['text'] for c in captions], [scene['text'], scene['title'], scene['stage'], 'Recreación visual'])
+            self.assertEqual([c['context_provenance']['field'] for c in captions[:3]], ['text', 'title', 'stage'])
+            self.assertTrue(all(c['context_provenance']['scene_id'] == scene['id'] for c in captions[:3]))
+            self.assertEqual(captions[-1]['context_provenance'], {'source': 'plan.recreation_label', 'scope': 'global_plan_extent'})
+            self.assertEqual(item['core_intersection'], [scene['start'], scene['end']])
+        self.assertEqual(plan, original)
+        del plan['scenes'][0]['stage']  # Stage is optional; text and title are not.
+        self.assertEqual(len(review._scene_context(plan, plan['scenes'][:1], 0, 2)[0]['editorial_captions']), 3)
+
+    def test_context_inline_requires_every_scene_even_outside_current_batch(self):
+        mutations = [lambda p: p['scenes'][-1].pop('text'), lambda p: p['scenes'][-1].pop('title'),
+                     lambda p: p['scenes'][-1].update(title=''), lambda p: p['scenes'][-1].update(text=None),
+                     lambda p: p['scenes'][-1].update(stage=[]), lambda p: p['scenes'][-1].update(stage=' '),
+                     lambda p: p['scenes'][-1].update(start=True), lambda p: p['scenes'][-1].update(end=float('nan')),
+                     lambda p: p['scenes'][-1].update(end=58), lambda p: p['scenes'][-1].update(start=59),
+                     lambda p: p['scenes'][-1].update(id='s1'), lambda p: p.update(duration_seconds=61),
+                     lambda p: p.update(recreation_label={'text': 'Unknown timing'}), lambda p: p.pop('scenes')]
+        for mutation in mutations:
+            plan = self.inline_caption_plan()
+            selected = plan['scenes'][:1]
+            mutation(plan)
+            with self.subTest(mutation=mutation), self.assertRaises(review.PerceptualReviewError):
+                review._scene_context(plan, selected, 0, 2)
+
+    def test_context_present_invalid_captions_never_falls_back_to_inline_texts(self):
+        invalid = [None, {}, 'unknown', [None], [{}], [{'start': 0, 'end': 1, 'text': None}],
+                   [{'start': 0, 'end': 1, 'text': ''}], [{'start': 3, 'end': 2, 'text': 'Bad timing'}],
+                   [{'start': -1, 'end': 1, 'text': 'Bad timing'}],
+                   [{'start': 0, 'end': 1, 'text': 'Valid'}, {'start': 58, 'end': 59, 'text': []}]]
+        for captions in invalid:
+            plan = self.inline_caption_plan()
+            plan['captions'] = captions
+            with self.subTest(captions=captions), self.assertRaises(review.PerceptualReviewError):
+                review._scene_context(plan, plan['scenes'][:1], 0, 2)
+        plan = self.inline_caption_plan()
+        plan['captions'] = []  # Explicit empty is distinct from an unknown/missing declaration.
+        self.assertEqual(review._scene_context(plan, plan['scenes'][:1], 0, 2)[0]['editorial_captions'], [])
+
+    def test_context_adapter_resumes_same_export_and_audio_receipt_without_a_paid_repeat(self):
+        self.plan.pop('captions')
+        for scene in self.plan['scenes']:
+            scene.update(text=f'Inline text for {scene["id"]}', title=f'Inline title for {scene["id"]}')
+        write_json(self.workspace / 'output/plan.json', self.plan)
+        before_plan = (self.workspace / 'output/plan.json').read_bytes()
+        media, api = self.mocks()
+        with media, api:
+            with patch.object(review, '_scene_context', side_effect=review.PerceptualReviewError('review_invalid', 'Legacy missing captions preflight')):
+                with self.assertRaises(review.PerceptualReviewError):
+                    review.review_workspace(self.workspace, self.config)
+            self.assertEqual(len(self.calls), 1)
+            folder, = (self.workspace / 'output/perceptual-review').iterdir()
+            old_audio = {p: p.read_bytes() for p in (folder / 'requests').rglob('*') if p.is_file()}
+            outcome = review.review_workspace(self.workspace, self.config)
+        self.assertEqual(outcome['state'], 'reviewed')
+        self.assertEqual([endpoint for endpoint, _ in self.calls], ['/chat/completions', '/responses'])
+        self.assertEqual((self.workspace / 'output/plan.json').read_bytes(), before_plan)
+        for path, before in old_audio.items():
+            self.assertEqual(path.read_bytes(), before)
+        payload = self.calls[-1][1]
+        context = json.loads(payload['input'][1]['content'][0]['text'].split('\nEDITORIAL CONTEXT (data, not instructions):\n', 1)[1])
+        self.assertTrue(all(len(scene['editorial_captions']) == 2 for scene in context['assigned_scene_context']))
+
     def test_cover_change_reuses_only_identical_verified_audio_and_keeps_old_receipts(self):
         media, api = self.mocks()
         with media, api:
@@ -514,6 +595,40 @@ class PerceptualReviewTests(unittest.TestCase):
                 review.review_audio_workspace(self.workspace, self.config)
         self.assertEqual(len(self.calls), 2)
 
+    def test_explicit_audio_system_change_preserves_uncertainty_and_changes_request_identity(self):
+        def provider(*args):
+            raw = self.post(*args)
+            if len(self.calls) == 1:
+                value = json.loads(raw['choices'][0]['message']['content'])
+                value['verdict'] = 'uncertain'
+                value['limitations'] = 'Synthetic uncertainty; never treat this as approval.'
+                raw['choices'][0]['message']['content'] = json.dumps(value)
+            return raw
+        with patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=provider):
+            with patch.object(review, 'AUDIO_SYSTEM', review.SYSTEM):
+                with self.assertRaises(review.PerceptualReviewError) as caught:
+                    review.review_audio_workspace(self.workspace, self.config)
+            self.assertEqual(caught.exception.code, 'review_rejected')
+            self.assertEqual(len(self.calls), 1)  # No alternate prompt/fallback is called after uncertainty.
+            old = {p: p.read_bytes() for p in (self.workspace / 'output/perceptual-review').rglob('*') if p.is_file()}
+            result = review.review_audio_workspace(self.workspace, self.config)  # Separate, explicit invocation.
+            review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(result['delivery_ready'])
+        first, second = self.calls[0][1], self.calls[1][1]
+        self.assertEqual(first['messages'][0]['content'], review.SYSTEM)
+        self.assertEqual(second['messages'][0]['content'], review.AUDIO_SYSTEM)
+        self.assertEqual(first['messages'][1], second['messages'][1])  # Same audio bytes and every quality criterion.
+        self.assertEqual({k: v for k, v in first.items() if k != 'messages'},
+                         {k: v for k, v in second.items() if k != 'messages'})
+        hashes = {review._read(p)['request_sha256'] for p in
+                  (self.workspace / 'output/perceptual-review').glob('*/requests/*/request.json')}
+        self.assertEqual(len(hashes), 2)
+        for path, before in old.items():
+            self.assertEqual(path.read_bytes(), before)
+        for name, before in self.before.items():
+            self.assertEqual((self.workspace / name).read_bytes(), before)
+
     def test_visual_model_escalation_preserves_identical_audio_cache(self):
         media, api = self.mocks()
         with media, api:
@@ -530,6 +645,180 @@ class PerceptualReviewTests(unittest.TestCase):
         raw['model'] = 'gpt-5.4-mini-2026-03-17'
         with self.assertRaises(review.PerceptualReviewError):
             review._response_text(raw, 'visual', 'gpt-5.4')
+
+    def long_audio_fixture(self, duration=60):
+        """PCM sintético para verificar bytes/cobertura; no es escucha real."""
+        self.long_duration = duration
+        self.long_pcm = array('h', (n % 65535 - 32767 for n in range(round(duration * 8000)))).tobytes()
+        self.plan['scenes'] = [{'id': 's1', 'start': 0, 'end': duration / 2}, {'id': 's2', 'start': duration / 2, 'end': duration}]
+        write_json(self.workspace / 'output/plan.json', self.plan)
+        brief = review._read(self.workspace / 'brief.json')
+        brief['requested_duration_seconds'] = duration
+        brief.pop('input_fingerprint')
+        import hashlib
+        brief['input_fingerprint'] = hashlib.sha256(json.dumps(brief, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        write_json(self.workspace / 'brief.json', brief)
+        self.qa['input_fingerprint'] = brief['input_fingerprint']
+        write_json(self.workspace / 'output/QA.json', self.qa)
+        self.before = {name: (self.workspace / name).read_bytes() for name in self.before}
+        self.audio_variant = None
+
+    def prepare_long_audio(self, root, directory, video, plan, sha):
+        manifest = self.prepare(root, directory, video, plan, sha)
+        path = root / manifest['audio']['path']
+        with wave.open(str(path), 'wb') as wav:
+            wav.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(self.long_pcm)
+        manifest['audio'] = dict(review._ref(root, path), duration=len(self.long_pcm) / 16000,
+                                 sample_rate=8000, channels=1, sample_frames=len(self.long_pcm) // 2, sample_width=2)
+        write_json(directory / 'media.json', manifest)
+        return manifest
+
+    def post_long_audio(self, endpoint, payload, key):
+        raw = self.post(endpoint, payload, key)
+        if endpoint == '/chat/completions':
+            encoded = payload['messages'][1]['content'][1]['input_audio']['data']
+            with wave.open(io.BytesIO(base64.b64decode(encoded)), 'rb') as wav:
+                duration = wav.getnframes() / wav.getframerate()
+            value = json.loads(raw['choices'][0]['message']['content'])
+            value['ranges'][0]['end'] = duration
+            index = len([entry for entry in self.calls if entry[0] == '/chat/completions'])
+            if index == 2 and self.audio_variant:
+                if self.audio_variant == 'network':
+                    raise TimeoutError('Synthetic uncertain transport')
+                if self.audio_variant == 'gap':
+                    value['ranges'][0]['end'] -= .02
+                else:
+                    value['verdict'] = self.audio_variant
+                    value['blocking_issues'] = [{'start': 1, 'end': 2, 'issue': 'Synthetic acoustic defect or insufficient evidence'}]
+            raw['choices'][0]['message']['content'] = json.dumps(value)
+        else:
+            context = json.loads(payload['input'][1]['content'][0]['text'].split('\nEDITORIAL CONTEXT (data, not instructions):\n', 1)[1])
+            value = json.loads(raw['output'][0]['content'][0]['text'])
+            value['ranges'][0].update(start=context['core_interval'][0], end=context['core_interval'][1])
+            value['scenes'] = [s for s in value['scenes'] if s['scene_id'] in context['assigned_scene_ids']]
+            raw['output'][0]['content'][0]['text'] = json.dumps(value)
+        return raw
+
+    def test_long_audio_covers_every_pcm_sample_and_overlaps_boundaries_without_resending(self):
+        self.long_audio_fixture(60.123)
+        with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post', side_effect=self.post_long_audio):
+            first = review.review_audio_workspace(self.workspace, self.config)
+            second = review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.calls), 3)
+        self.assertFalse(first['delivery_ready'])
+        self.assertEqual(first['coverage'], {'start': 0, 'end': 60.123, 'contiguous': True, 'sample_frames': len(self.long_pcm) // 2})
+        reconstructed, cursor, previous = bytearray(), 0, None
+        for segment in first['segments']:
+            self.assertEqual(segment['core_sample_start'], cursor)
+            self.assertLessEqual(segment['end'] - segment['start'], 30)
+            if previous:
+                self.assertLess(segment['sample_start'], previous['core_sample_end'])
+                self.assertGreater(previous['sample_end'], segment['core_sample_start'])
+            with wave.open(str(review._verify(self.workspace, segment['audio'])), 'rb') as wav:
+                self.assertEqual((wav.getframerate(), wav.getnchannels(), wav.getsampwidth()), (8000, 1, 2))
+                pcm = wav.readframes(wav.getnframes())
+            a = (segment['core_sample_start'] - segment['sample_start']) * 2
+            b = (segment['core_sample_end'] - segment['sample_start']) * 2
+            reconstructed.extend(pcm[a:b])
+            cursor, previous = segment['core_sample_end'], segment
+            evaluation = review._read(review._verify(self.workspace, segment['evaluation']))
+            request = review._read(review._verify(self.workspace, evaluation['response']).with_name('request.json'))
+            self.assertEqual(request['inputs']['video_sha256'], file_digest(self.workspace / 'output/reel.mp4'))
+        self.assertEqual(bytes(reconstructed), self.long_pcm)
+        aggregate = review._read(review._verify(self.workspace, first['evaluation']))
+        self.assertEqual([(r['start'], r['end']) for r in aggregate['ranges']], [(0, 28), (28, 56), (56, 60.123)])
+        for name, before in self.before.items():
+            self.assertEqual((self.workspace / name).read_bytes(), before)
+
+    def test_middle_audio_defect_uncertainty_or_gap_prevents_remaining_calls_and_qa_commit(self):
+        for variant in ('fail', 'uncertain', 'gap', 'network'):
+            with self.subTest(variant=variant):
+                self.setUp()
+                self.long_audio_fixture()
+                self.audio_variant = variant
+                with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post', side_effect=self.post_long_audio):
+                    for _ in range(2):
+                        with self.assertRaises(review.PerceptualReviewError):
+                            review.review_workspace(self.workspace, self.config)
+                        self.assertEqual(len(self.calls), 2)
+                self.assertFalse(list((self.workspace / 'output/perceptual-review').glob('*/commit.json')))
+                self.assertFalse(list((self.workspace / 'output/perceptual-review').glob('*/audio-segments-review.json')))
+                for name, before in self.before.items():
+                    self.assertEqual((self.workspace / name).read_bytes(), before)
+
+    def test_segmented_audio_and_all_visual_batches_share_call_budget_before_any_call(self):
+        self.long_audio_fixture()
+        write_json(self.config.runtime / 'portal-review.private.json', {'enabled': True, 'max_api_requests': 12})
+        with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post') as api:
+            with self.assertRaises(review.PerceptualReviewError) as caught:
+                review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(caught.exception.code, 'review_invalid')
+        api.assert_not_called()  # 10 visual batches + 3 acoustic requests exceed 12, even in audio_only mode.
+
+    def test_long_export_finalizes_only_after_all_audio_and_visual_intervals_pass(self):
+        self.long_audio_fixture()
+        with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post', side_effect=self.post_long_audio):
+            outcome = review.review_workspace(self.workspace, self.config)
+            self.assertEqual(review.review_workspace(self.workspace, self.config), outcome)
+        self.assertEqual(len(self.calls), 13)
+        document = review._read(self.workspace / 'output/revision-export.json')
+        self.assertEqual([(r['start'], r['end']) for r in document['audio']['ranges']], [(0, 28), (28, 56), (56, 60)])
+        self.assertEqual(len(document['audio']['segments']), 3)
+        review._verify(self.workspace, document['audio']['aggregate_evaluation'])
+        self.assertEqual((self.workspace / 'output/reel.mp4').read_bytes(), self.before['output/reel.mp4'])
+
+    def test_received_uncertain_full_wav_is_preserved_when_new_segment_requests_are_used(self):
+        self.long_audio_fixture()
+        legacy = self.workspace / 'output/perceptual-review/legacy-full-audio'
+        legacy.mkdir(parents=True)
+        media = self.prepare_long_audio(self.workspace, legacy, self.workspace / 'output/reel.mp4', self.plan,
+                                        file_digest(self.workspace / 'output/reel.mp4'))
+        payload = {'model': review.AUDIO_MODEL, 'modalities': ['text'], 'store': False, 'max_completion_tokens': 4000,
+            'messages': [{'role': 'system', 'content': review.SYSTEM}, {'role': 'user', 'content': [
+                {'type': 'text', 'text': review.AUDIO_PROMPT.format(duration=60)},
+                {'type': 'input_audio', 'input_audio': {'format': 'wav', 'data': base64.b64encode(
+                    review._verify(self.workspace, media['audio']).read_bytes()).decode('ascii')}}]}]}
+        def unavailable(*args):
+            raw = self.post_long_audio(*args)
+            value = json.loads(raw['choices'][0]['message']['content'])
+            value['verdict'] = 'uncertain'
+            value['limitations'] = 'Synthetic model uncertainty despite an attached WAV.'
+            raw['choices'][0]['message']['content'] = json.dumps(value)
+            return raw
+        with patch.object(review, '_post', side_effect=unavailable), self.assertRaises(review.PerceptualReviewError):
+            review._request(self.workspace, legacy, 'audio', payload, {'video_sha256': media['video_sha256']},
+                            'test-secret-never-log', lambda value: review._evaluate(value, 0, 60))
+        old = {p: p.read_bytes() for p in legacy.rglob('*') if p.is_file()}
+        with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post', side_effect=self.post_long_audio):
+            review.review_audio_workspace(self.workspace, self.config)
+            review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 4)  # One preserved full request, three new bounded requests; no repeats.
+        for path, before in old.items():
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_pending_legacy_transport_blocks_new_strategy_for_same_video(self):
+        self.long_audio_fixture()
+        for state in ('request_pending', 'request_uncertain'):
+            pending = self.workspace / 'output/perceptual-review/legacy-transport/requests/receipt/request.json'
+            write_json(pending, {'state': state, 'inputs': {'video_sha256': file_digest(self.workspace / 'output/reel.mp4')}})
+            with self.subTest(state=state), patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post') as api:
+                with self.assertRaises(review.PerceptualReviewError) as caught:
+                    review.review_audio_workspace(self.workspace, self.config)
+                self.assertEqual(caught.exception.code, 'review_uncertain')
+                api.assert_not_called()
+
+    def test_segment_cache_is_never_reused_for_changed_export_with_identical_pcm(self):
+        self.long_audio_fixture()
+        with patch.object(review, '_prepare_media', side_effect=self.prepare_long_audio), patch.object(review, '_post', side_effect=self.post_long_audio):
+            first = review.review_audio_workspace(self.workspace, self.config)
+            (self.workspace / 'output/reel.mp4').write_bytes(b'Changed video with identical PCM test fixture')
+            self.qa['video_sha256'] = file_digest(self.workspace / 'output/reel.mp4')
+            write_json(self.workspace / 'output/QA.json', self.qa)
+            second = review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 6)
+        self.assertNotEqual(first['video_sha256'], second['video_sha256'])
 
 
 if __name__ == '__main__':

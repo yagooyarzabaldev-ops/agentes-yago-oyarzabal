@@ -302,6 +302,10 @@ y/o {"code":"review_pending","modality":"audio","dependency":"host_perceptual_re
 No declarar performed desde este sandbox sin evidencia. Cualquier defecto real,
 material ausente o limitación adicional debe conservarse también como texto en
 blocking_issues; jamás ocultarlo dentro de un objeto de revisión pendiente.
+En output/plan.json declarar captions:[{"start":0,"end":2,"text":"texto exacto"}]
+con todos los títulos, rótulos y textos editoriales visibles y sus intervalos
+reales. Si no hay textos, declarar captions:[] explícitamente. Los campos text,
+title y stage de cada escena pueden complementar la lista, no omitir rótulos.
 ''')
     if source is None:
         rules += '\nEste es un pedido creativo sin enlace. No existe source.json ni source-review.json; desarrollar brief.json sin inventar referencia ni análisis.\n'
