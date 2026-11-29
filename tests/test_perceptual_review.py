@@ -30,7 +30,7 @@ class PerceptualReviewTests(unittest.TestCase):
         (self.workspace / 'output/reel.mp4').write_bytes(b'fixture export, not playable media')
         (self.workspace / 'output/portada.png').write_bytes(b'fixture cover, not actual image')
         (self.workspace / 'output/guion.txt').write_text('Synthetic script for tests only.', encoding='utf-8')
-        self.plan = {'visual_mode': 'recreation', 'thumbnail_source_scene_id': 's2',
+        self.plan = {'visual_mode': 'recreation', 'thumbnail_source_scene_id': 's2', 'captions': [],
                      'scenes': [{'id': 's1', 'start': 0, 'end': 3}, {'id': 's2', 'start': 3, 'end': 6}]}
         write_json(self.workspace / 'output/plan.json', self.plan)
         write_json(self.workspace / 'output/revision-export.json', {'visual': {'status': 'pending'}, 'audio': {'status': 'pending'}})
@@ -53,12 +53,12 @@ class PerceptualReviewTests(unittest.TestCase):
         wav.write_bytes(b'whole AAC decoded PCM fixture')
         mosaics = []
         artifacts = [review._ref(root, wav)]
-        for i in range(6):
+        for i in range(30):
             image = media / f'mosaic-{i}.jpg'
-            image.write_bytes(f'frames {i*30}-{i*30+29}'.encode())
+            image.write_bytes(f'frames {i*6}-{i*6+5}'.encode())
             ref = review._ref(root, image)
             artifacts.append(ref)
-            mosaics.append(dict(ref, first_frame=i*30, last_frame=i*30+29, start=i, end=i+1, columns=6, rows=5))
+            mosaics.append(dict(ref, first_frame=i*6, last_frame=i*6+5, start=i/5, end=(i+1)/5, columns=3, rows=2))
         scenes = {}
         for scene in plan['scenes']:
             scenes[scene['id']] = []
@@ -87,7 +87,7 @@ class PerceptualReviewTests(unittest.TestCase):
         if endpoint == '/chat/completions':
             return {'id': 'audio-response', 'model': review.AUDIO_MODEL, 'usage': {'input_tokens': 12},
                     'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(value)}}]}
-        value.update(scenes=[{'scene_id': s['id'], 'subject_visible': True, 'text_legible': True,
+        value.update(schema_version=2, scenes=[{'scene_id': s['id'], 'subject_visible': True, 'text_legibility': 'legible',
                               'framing_observation': 'Synthetic framing assertion.'} for s in self.plan['scenes']],
                      thumbnail={'representative': True, 'source_scene_id': 's2', 'observation': 'Synthetic thumbnail assertion.'})
         return {'id': 'vision-response', 'status': 'completed', 'model': review.VISION_MODEL,
@@ -124,6 +124,9 @@ class PerceptualReviewTests(unittest.TestCase):
             self.assertEqual(review.review_workspace(self.workspace, self.config), outcome)
         self.assertEqual(outcome['frame_count'], 180)
         self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls[1][1]['model'], 'gpt-5.4')
+        self.assertEqual(self.calls[1][1]['reasoning'], {'effort': 'medium'})
+        self.assertEqual(self.calls[1][1]['max_output_tokens'], 12000)
         self.assertEqual(review._read(self.workspace / 'result.json')['status'], 'ready')
         qa = review._read(self.workspace / 'output/QA.json')
         self.assertEqual(qa['perceptual_review']['listening'], 'performed')
@@ -135,7 +138,7 @@ class PerceptualReviewTests(unittest.TestCase):
         self.assertEqual((backup / 'output_QA.json').read_bytes(), self.before['output/QA.json'])
         self.assertEqual((backup / 'result.json').read_bytes(), self.before['result.json'])
         images = [x for x in self.calls[1][1]['input'][1]['content'] if x['type'] == 'input_image']
-        self.assertEqual(len(images), 13)  # 6 complete mosaics + 6 large samples + cover
+        self.assertEqual(len(images), 37)  # 30 complete mosaics + 6 large samples + cover
         for path in Path(outcome['receipt']).parent.rglob('*.json'):
             self.assertNotIn('test-secret-never-log', path.read_text(encoding='utf-8'))
 
@@ -275,7 +278,7 @@ class PerceptualReviewTests(unittest.TestCase):
                     wav.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
                     wav.writeframes(b'\0' * (48000*6*4))
             elif 'mosaic-' in str(output) or 'sample-' in str(output):
-                for number in range(1, 7):
+                for number in range(1, 31 if 'mosaic-' in str(output) else 7):
                     Path(str(output).replace('%05d', f'{number:05d}')).write_bytes(b'fixture raster')
             return types.SimpleNamespace(stdout='')
 
@@ -286,11 +289,87 @@ class PerceptualReviewTests(unittest.TestCase):
         self.assertEqual(covered, list(range(180)))
         self.assertEqual(manifest['audio']['sample_frames'], 48000*6)
         mosaic_command = next(c for c in commands if 'mosaic-' in c[-1])
-        self.assertIn('scale=180:320,tile=6x5:nb_frames=30:padding=0:margin=0', mosaic_command)
+        self.assertIn('scale=360:640,tile=3x2:nb_frames=6:padding=0:margin=0', mosaic_command)
         self.assertNotIn('-r', mosaic_command)
         audio_command = next(c for c in commands if c[-1].endswith('.wav'))
         for forbidden in ('-ss', '-t', '-ar', '-ac', '-af'):
             self.assertNotIn(forbidden, audio_command)
+
+    def test_45_seconds_use_225_native_size_mosaics_and_eight_batches(self):
+        mosaics = [{'start': i/5, 'end': (i+1)/5, 'first_frame': i*6, 'last_frame': i*6+5} for i in range(225)]
+        batches = review._visual_batches({'mosaics': mosaics})
+        self.assertEqual(len(batches), 8)
+        self.assertEqual(batches[0], (0, 30))
+        self.assertEqual(batches[-1], (210, 225))
+        covered = [f for first, stop in batches for row in mosaics[first:stop] for f in range(row['first_frame'], row['last_frame']+1)]
+        self.assertEqual(covered, list(range(1350)))
+        import math
+        self.assertEqual(math.ceil(1080/32)*math.ceil(1280/32), 1360)
+        self.assertLessEqual(1360, 2500)
+        self.assertLessEqual(max(1080, 1280), 2048)
+
+    def test_context_distinguishes_planned_still_captions_and_documented_roles(self):
+        plan = {'sources': {'photo': 'material/before.jpg', 'clip': 'material/work.mp4'},
+            'source_roles': [{'id': 'before', 'observation': 'The client before the haircut'},
+                             {'id': 'tools', 'observation': 'Professional hands and tools'}],
+            'captions': [{'start': 0, 'end': 3, 'text': 'BEFORE'}]}
+        scenes = [{'id': 's1', 'start': 0, 'end': 3, 'source': 'photo', 'source_role_id': 'before'},
+                  {'id': 's2', 'start': 3, 'end': 6, 'source': 'clip', 'source_role_id': 'tools'}]
+        context = review._scene_context(plan, scenes, 0, 6)
+        self.assertEqual(context[0]['media_type'], 'still')
+        self.assertEqual(context[0]['source_observation'], 'The client before the haircut')
+        self.assertEqual(context[1]['editorial_captions'], [])
+        value = {'schema_version': 2, 'verdict': 'pass', 'ranges': [{'start': 0, 'end': 6, 'observation': 'Synthetic'}],
+                 'blocking_issues': [], 'limitations': 'Fixture', 'thumbnail': {'representative': True,
+                    'source_scene_id': 's2', 'observation': 'Synthetic'}, 'scenes': [
+                    {'scene_id': 's1', 'subject_visible': True, 'text_legibility': 'legible', 'framing_observation': 'Synthetic still'},
+                    {'scene_id': 's2', 'subject_visible': True, 'text_legibility': 'not_applicable', 'framing_observation': 'Synthetic tools'}]}
+        review._evaluate(value, 0, 6, ['s1', 's2'], 's2', ['s1'])
+        for legibility in ('not_applicable', 'uncertain', 'illegible'):
+            value['scenes'][0]['text_legibility'] = legibility
+            with self.assertRaises(review.PerceptualReviewError):
+                review._evaluate(value, 0, 6, ['s1', 's2'], 's2', ['s1'])
+
+    def test_cover_change_reuses_only_identical_verified_audio_and_keeps_old_receipts(self):
+        media, api = self.mocks()
+        with media, api:
+            first = review.review_audio_workspace(self.workspace, self.config)
+            old_files = {path: path.read_bytes() for path in (self.workspace / 'output/perceptual-review').rglob('*') if path.is_file()}
+            (self.workspace / 'output/portada.png').write_bytes(b'new cover without changing audio or MP4')
+            second = review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(first['evaluation'], second['evaluation'])
+        for path, data in old_files.items():
+            self.assertEqual(path.read_bytes(), data)
+        marker, = (self.workspace / 'output/perceptual-review').glob('*/requests/*/reused.json')
+        linked = review._read(marker)
+        for key in ('source_request', 'source_response', 'source_evaluation'):
+            review._verify(self.workspace, linked[key])
+
+    def test_acoustic_prompt_change_does_not_reuse_prior_paid_request(self):
+        media, api = self.mocks()
+        with media, api:
+            review.review_audio_workspace(self.workspace, self.config)
+            with patch.object(review, 'AUDIO_PROMPT', review.AUDIO_PROMPT + ' Additional criterion for this test.'):
+                review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_visual_model_escalation_preserves_identical_audio_cache(self):
+        media, api = self.mocks()
+        with media, api:
+            with patch.object(review, 'VISION_MODEL', 'gpt-5.4-mini'):
+                first = review.review_audio_workspace(self.workspace, self.config)
+            second = review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(first['evaluation'], second['evaluation'])
+
+    def test_requested_visual_model_accepts_its_snapshot_but_not_mini_prefix(self):
+        raw = {'model': 'gpt-5.4-2026-03-05', 'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': '{"fixture": true}'}]}]}
+        self.assertEqual(review._response_text(raw, 'visual', 'gpt-5.4'), {'fixture': True})
+        raw['model'] = 'gpt-5.4-mini-2026-03-17'
+        with self.assertRaises(review.PerceptualReviewError):
+            review._response_text(raw, 'visual', 'gpt-5.4')
 
 
 if __name__ == '__main__':

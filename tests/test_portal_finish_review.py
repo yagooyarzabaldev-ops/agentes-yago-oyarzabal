@@ -70,6 +70,104 @@ class FinishReviewTests(unittest.TestCase):
                     worker.review_output(workspace)
                 worker.reviewer.assert_not_called()
 
+    def test_narrator_final_review_pending_reaches_review_and_delivery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            worker, state, workspace, _, paths, verification = self.fixture(folder)
+            worker.receipt_path('job1').unlink()
+            state.update(state='received', voice_mode='narrator_lito', run_id=None, review_pending=False)
+            events = []
+            def call(route, body):
+                self.assertTrue(route.endswith('/claim'))
+                state.update(state='producing', run_id=body['runId'])
+                return {'job': dict(state)}
+            def pull(_):
+                path = worker.runtime / 'job1/pedido.json'
+                write_json(path, {'job': dict(state)})
+                return {'snapshot': str(path)}
+            def prepare(root, snapshot, target, run_id):
+                brief = dict(snapshot['job'], narration_stage='planning')
+                brief['input_fingerprint'] = brief_fingerprint(brief)
+                write_json(target / 'brief.json', brief)
+                write_json(target / 'material/narrator.json', {'test_fixture': True})
+                return brief
+            def execute(command, target, log_path, should_stop):
+                brief = json.loads((target / 'brief.json').read_text(encoding='utf-8'))
+                events.append(brief['narration_stage'])
+                result = ({'status': 'needs_narration', 'summary': 'Guion preparado.'}
+                          if brief['narration_stage'] == 'planning'
+                          else {'status': 'needs_material', 'summary': 'Falta completar la revisión de imagen y escucha.'})
+                write_json(target / 'result.json', result)
+            def validate(target):
+                events.append('validate')
+                result = json.loads((target / 'result.json').read_text(encoding='utf-8'))
+                if result['status'] == 'needs_material':
+                    raise ProductionIssue('review_pending', 'Falta revisión completa.')
+                return paths, verification
+            def review(target, config=None):
+                events.append('review')
+                self.assertEqual(json.loads((target / 'result.json').read_text(encoding='utf-8'))['status'], 'needs_material')
+                write_json(target / 'result.json', {'status': 'ready'})
+            def script(*_):
+                events.append('script')
+                state.update(state='script_approved')
+                return {'script_revision': 1}
+            def reel(*_, **kwargs):
+                events.append('reel')
+                state.update(state='delivered')
+                return {'state': 'delivered', 'asset_id': 'final1'}
+            worker.portal.call, worker.portal.pull = call, pull
+            worker.portal.script, worker.portal.reel = script, reel
+            worker.executor, worker.validator, worker.reviewer = Mock(side_effect=execute), validate, Mock(side_effect=review)
+            worker.narrator = Mock(return_value={'request_sha256': 'a' * 64})
+            worker.guard_narrator_job, worker.guard_narration_files = Mock(), Mock()
+            with patch('marketing.portal_worker.find_codex', return_value='codex.exe'), \
+                    patch('marketing.portal_worker.prepare_workspace', side_effect=prepare), \
+                    patch('marketing.portal_worker.narration_request', return_value=({}, 'a' * 64)), \
+                    patch('marketing.portal_worker.validate_narration_bundle'), \
+                    patch('marketing.portal_worker.activity', return_value=contextlib.nullcontext()):
+                result = worker.process_one(dict(state))
+            self.assertEqual(result['state'], 'delivered')
+            self.assertEqual(events, ['planning', 'render', 'validate', 'review', 'validate', 'script', 'reel'])
+            self.assertEqual(worker.executor.call_count, 2)
+            worker.narrator.assert_called_once()
+            worker.reviewer.assert_called_once()
+            self.assertGreaterEqual(worker.guard_narration_files.call_count, 3)
+
+    def test_narrator_review_exception_only_applies_to_final_render(self):
+        cases = (('planning', 'needs_material', 'Falta completar la revisión.', 'review_pending'),
+                 ('render', 'needs_material', 'Falta una grabación de voz.', 'needs_material'),
+                 ('render', 'needs_material', 'Falta ffmpeg.', 'production_incomplete'),
+                 ('render', 'needs_material', 'Falta completar la revisión.', 'execution_blocked'),
+                 ('render', 'needs_narration', 'Otra voz.', 'narrator_repeat_forbidden'),
+                 ('render', 'unknown', 'Estado inválido.', 'result_invalid'))
+        for stage, status, summary, expected_code in cases:
+            with self.subTest(stage=stage, code=expected_code), tempfile.TemporaryDirectory() as folder:
+                worker, state, workspace, receipt, _, _ = self.fixture(folder)
+                receipt['planning_fingerprint'] = receipt['input_fingerprint']
+                write_json(workspace / 'material/narrator.json', {'test_fixture': True})
+                write_json(workspace / 'result.json', {'status': status if stage == 'planning' else 'needs_narration',
+                                                      'summary': summary})
+                worker.narrator = Mock(return_value={'request_sha256': 'a' * 64})
+                worker.guard_narrator_job, worker.guard_narration_files = Mock(), Mock()
+                worker.reviewer = Mock()
+                def render(command, target, log_path, should_stop):
+                    write_json(target / 'result.json', {'status': status, 'summary': summary})
+                    if expected_code == 'execution_blocked':
+                        log_path.write_text('sandbox: read-only\nexec_command Rejected: blocked by policy\n', encoding='utf-8')
+                worker.executor = Mock(side_effect=render)
+                with patch('marketing.portal_worker.narration_request', return_value=({}, 'a' * 64)), \
+                        patch('marketing.portal_worker.validate_narration_bundle'), \
+                        patch('marketing.portal_worker.activity', return_value=contextlib.nullcontext()), \
+                        self.assertRaises(ProductionIssue) as caught:
+                    worker.narrate_and_render('codex.exe', workspace, {'job': state}, receipt,
+                                             worker.receipt_path('job1'), worker.runtime / 'receipts/job1.codex.log')
+                self.assertEqual(caught.exception.code, expected_code)
+                worker.reviewer.assert_not_called()
+                worker.guard_narration_files.assert_not_called()
+                if stage == 'planning':
+                    worker.narrator.assert_not_called()
+                    worker.executor.assert_not_called()
+
     def test_finish_existing_export_delivers_without_rerender_and_keeps_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
             worker, state, workspace, original, paths, verification = self.fixture(folder)

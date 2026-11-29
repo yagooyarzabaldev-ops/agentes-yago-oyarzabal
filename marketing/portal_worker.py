@@ -951,8 +951,12 @@ class Worker:
         if result.get('status') == 'needs_narration':
             raise ProductionIssue('narrator_repeat_forbidden', 'El montaje volvió a solicitar voz. Se detuvo para evitar una generación repetida o un cambio de guion.')
         if result.get('status') == 'needs_material':
-            raise needs_material_issue(result.get('summary'), log_path)
-        if result.get('status') != 'ready':
+            issue = needs_material_issue(result.get('summary'), log_path)
+            if issue.code != 'review_pending':
+                raise issue
+            # Only a final render awaiting perceptual review reaches review_output.
+            # Keep its result pending; that gate must perform and validate the review.
+        elif result.get('status') != 'ready':
             raise ProductionIssue('result_invalid', 'El montaje con locutor terminó sin un resultado válido; no se habilitó la entrega.')
         self.guard_narration_files(workspace, receipt)
 
