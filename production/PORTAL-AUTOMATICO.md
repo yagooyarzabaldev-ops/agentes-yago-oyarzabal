@@ -94,3 +94,10 @@ El worker inicia y detiene un hilo independiente que envía la proyección por `
 ## Verificación y límites
 
 Las pruebas del módulo usan archivos temporales y dobles de Codex/FFmpeg/portal; no llaman modelos ni producen cargos. Un test aprobado no acredita generación real con la sesión actual, acceso a Pinterest, escucha completa ni aceptación del resultado. La primera producción real debe conservar esos límites en su reporte y su evidencia.
+## Corrección de música desde un pedido detenido
+
+El aviso de fuente musical faltante ofrece un formulario junto al estado: permite seleccionar un audio existente, adjuntar otro o indicar una publicación pública concreta de YouTube/Instagram. Si las instrucciones nombran inequívocamente un audio adjunto, el formulario lo preselecciona y espera «Guardar música y continuar». El servidor valida pertenencia, formato, cargas completas y revisión vigente. Conserva el resto del encargo y el cupo del envío original.
+
+La acción `correct-music` corresponde al dueño o al administrador y lleva a `correction_pending`; no invoca modelos. El ejecutor contrasta el intento y admite la reanudación automática solicitada solo para el fallo específico de música previo a ejecutar Codex, sin workspace, log, generación, carga o recibo incierto. Archiva el recibo anterior, registra el intento de reanudación y solo permite reclamar la revisión confirmada. Una respuesta incierta conserva el bloqueo y nunca repite el reclamo. La corrección requiere tener desplegados tanto el Site como el ejecutor actualizado.
+
+Los nuevos envíos con música propia sin archivo seleccionado o enlace compatible se rechazan antes de consumir cupo. El acceso real a una publicación pública se verifica al preparar producción.

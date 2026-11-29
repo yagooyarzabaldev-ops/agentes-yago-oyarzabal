@@ -968,7 +968,7 @@ class Worker:
             return {'state': 'blocked', 'code': self.blocker.get('code')}
         job_id = validate_id(candidate['id'])
         receipt_path = self.receipt_path(job_id)
-        if candidate.get('state') != 'received' or receipt_path.exists():
+        if candidate.get('state') != 'received' or not self.can_claim(candidate):
             return {'id': job_id, 'state': 'skipped'}
         executable = find_codex()
         if not executable:
@@ -1084,6 +1084,61 @@ class Worker:
             else:
                 self.transition('idle')
 
+    def can_claim(self, candidate):
+        path = self.receipt_path(candidate['id'])
+        if not path.exists():
+            return True
+        receipt = load_json(path)
+        return (receipt.get('state') == 'correction_ready'
+                and receipt.get('job_id') == candidate['id']
+                and receipt.get('ready_revision') == candidate.get('revision')
+                and candidate.get('run_id') is None)
+
+    def accept_music_correction(self, candidate):
+        """Consume an explicit customer correction only after a proven pre-execution failure."""
+        job_id = validate_id(candidate['id'])
+        path = self.receipt_path(job_id)
+        if not path.exists():
+            return {'id': job_id, 'state': 'skipped'}
+        receipt = load_json(path)
+        if receipt.get('state') != 'needs_attention':
+            return {'id': job_id, 'state': 'skipped'}
+        run_id = validate_id(str(receipt.get('run_id') or ''))
+        detail = self.portal.get(job_id)
+        job = detail['job']
+        if job.get('state') != 'correction_pending' or job.get('run_id') != run_id or job.get('revision') != candidate.get('revision'):
+            return {'id': job_id, 'state': 'skipped'}
+        prefix = 'El pedido requiere otra música: falta el audio adjunto'
+        unsafe = (receipt.get('job_id') != job_id or not receipt.get('message', '').startswith(prefix)
+                  or any(receipt.get(key) for key in ('started_at', 'workspace', 'video_sha256', 'verified_at', 'script_revision', 'delivery', 'reconciled', 'remote_state_unknown'))
+                  or safe_target(self.runtime, f'workspaces/{job_id}').exists()
+                  or safe_target(self.runtime, f'receipts/{job_id}.codex.log').exists()
+                  or any(f.get('kind') == 'reel' and f.get('state') != 'aborted' for f in detail.get('files', [])))
+        if unsafe:
+            receipt.update(state='correction_rejected', correction_at=now())
+            write_json(path, receipt)
+            self.portal.call(f'/jobs/{job_id}/production-error', {'revision': job['revision'], 'runId': run_id,
+                'feedback': 'La música quedó guardada. Producción debe revisar el intento anterior antes de reanudarlo.'})
+            return {'id': job_id, 'state': 'needs_attention'}
+        archive = safe_target(self.runtime, f'attempts/{job_id}/{run_id}/receipt.json')
+        if archive.exists():
+            return {'id': job_id, 'state': 'skipped'}
+        write_json(archive, receipt)
+        receipt.update(state='correction_retry_pending', correction_revision=job['revision'], correction_at=now())
+        write_json(path, receipt)
+        try:
+            result = self.portal.call(f'/jobs/{job_id}/retry', {'revision': job['revision'], 'runId': run_id,
+                'reason': 'Música completada por el cliente; fallo anterior comprobado antes de ejecutar producción.'})['job']
+            if result.get('id') != job_id or result.get('state') != 'received' or result.get('run_id') is not None or result.get('revision') != job['revision'] + 1:
+                raise AppError('La respuesta de reanudación no coincide con la corrección.')
+        except Exception:
+            receipt.update(state='correction_retry_unknown', updated_at=now())
+            write_json(path, receipt)
+            return {'id': job_id, 'state': 'correction_retry_unknown'}
+        receipt.update(state='correction_ready', ready_revision=result['revision'], updated_at=now())
+        write_json(path, receipt)
+        return {'id': job_id, 'state': 'received'}
+
     def once(self):
         if self.environment_blocked():
             self.show_blocked()
@@ -1091,7 +1146,11 @@ class Worker:
         for candidate in reversed(self.portal.list()):
             if self.requested_stop():
                 return None
-            if candidate.get('state') == 'received' and not self.receipt_path(candidate['id']).exists():
+            if candidate.get('state') == 'correction_pending':
+                result = self.accept_music_correction(candidate)
+                if result['state'] != 'skipped':
+                    return result
+            if candidate.get('state') == 'received' and self.can_claim(candidate):
                 return self.process_one(candidate)
         return None
 

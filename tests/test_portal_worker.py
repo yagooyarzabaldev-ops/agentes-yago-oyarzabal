@@ -66,6 +66,57 @@ class PortalWorkerTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, json.dumps(metadata) if command[0] == 'ffprobe' else '', '')
         return root, qa, runner
 
+    def music_correction_fixture(self, lost=False):
+        state = {'id': 'musicjob', 'state': 'correction_pending', 'run_id': 'previousrun', 'revision': 8}
+        calls = []
+        def call(route, data):
+            calls.append(route)
+            if route.endswith('/retry'):
+                state.update(state='received', run_id=None, revision=9)
+                if lost:
+                    raise TimeoutError('lost response')
+            return {'job': dict(state)}
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root),
+            get=lambda job: {'job': dict(state), 'files': []}, call=call, list=lambda: [dict(state)])
+        worker = Worker(portal=portal)
+        write_json(worker.receipt_path('musicjob'), {'job_id': 'musicjob', 'run_id': 'previousrun',
+            'state': 'needs_attention', 'message': 'El pedido requiere otra música: falta el audio adjunto o un enlace.'})
+        return worker, state, calls
+
+    def test_explicit_music_correction_preserves_attempt_and_allows_one_new_claim(self):
+        worker, state, calls = self.music_correction_fixture()
+        result = worker.once()
+        self.assertEqual(result['state'], 'received')
+        self.assertTrue(worker.can_claim(state))
+        self.assertFalse(worker.can_claim({**state, 'revision': 10}))
+        self.assertFalse(worker.can_claim({**state, 'run_id': 'different'}))
+        archive = self.root / 'runtime/portal/attempts/musicjob/previousrun/receipt.json'
+        self.assertEqual(json.loads(archive.read_text())['state'], 'needs_attention')
+        worker.accept_music_correction(state)
+        self.assertEqual(calls, ['/jobs/musicjob/retry'])
+        write_json(worker.receipt_path('musicjob'), {'state': 'claim_pending'})
+        self.assertFalse(worker.can_claim(state))
+
+    def test_lost_music_retry_response_never_claims_or_repeats(self):
+        worker, state, calls = self.music_correction_fixture(lost=True)
+        self.assertEqual(worker.once()['state'], 'correction_retry_unknown')
+        self.assertFalse(worker.can_claim(state))
+        self.assertIsNone(worker.once())
+        self.assertEqual(calls, ['/jobs/musicjob/retry'])
+
+    def test_music_correction_refuses_execution_evidence_and_wrong_attempt(self):
+        for field in ('started_at', 'workspace', 'video_sha256', 'delivery', 'remote_state_unknown'):
+            with self.subTest(field=field):
+                worker, state, calls = self.music_correction_fixture()
+                path = worker.receipt_path('musicjob')
+                receipt = json.loads(path.read_text());receipt[field] = 'evidence'
+                write_json(path, receipt)
+                self.assertEqual(worker.once()['state'], 'needs_attention')
+                self.assertNotIn('/jobs/musicjob/retry', calls)
+        worker, state, calls = self.music_correction_fixture()
+        self.assertEqual(worker.accept_music_correction({**state,'revision':7})['state'], 'skipped')
+        self.assertEqual(calls, [])
+
     def test_paths_reject_escape_and_symlink(self):
         for name in ('../outside', '/absolute', 'C:/secret', 'nested\\file', ''):
             with self.subTest(name=name), self.assertRaises(AppError):
