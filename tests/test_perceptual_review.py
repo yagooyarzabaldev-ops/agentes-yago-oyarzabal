@@ -47,13 +47,14 @@ class PerceptualReviewTests(unittest.TestCase):
         self.calls = []
 
     def prepare(self, root, directory, video, plan, sha):
+        duration = max(scene['end'] for scene in plan['scenes'])
         media = directory / 'media'
         media.mkdir(exist_ok=True)
         wav = media / 'audio.wav'
         wav.write_bytes(b'whole AAC decoded PCM fixture')
         mosaics = []
         artifacts = [review._ref(root, wav)]
-        for i in range(30):
+        for i in range(round(duration * 30 / 6)):
             image = media / f'mosaic-{i}.jpg'
             image.write_bytes(f'frames {i*6}-{i*6+5}'.encode())
             ref = review._ref(root, image)
@@ -68,11 +69,11 @@ class PerceptualReviewTests(unittest.TestCase):
                 ref = review._ref(root, image)
                 artifacts.append(ref)
                 scenes[scene['id']].append({'time': time, 'frame': round(time*30), 'evidence': ref})
-        metadata = {'format': {'duration': '6'}, 'streams': [
-            {'codec_type': 'video', 'duration': '6', 'start_time': '0', 'avg_frame_rate': '30/1'},
-            {'codec_type': 'audio', 'duration': '6', 'start_time': '0'}]}
-        result = {'video_sha256': sha, 'duration': 6, 'frame_count': 180, 'fps': 30, 'metadata': metadata,
-                  'mosaics': mosaics, 'scenes': scenes, 'audio': dict(review._ref(root, wav), duration=6), 'artifacts': artifacts}
+        metadata = {'format': {'duration': str(duration)}, 'streams': [
+            {'codec_type': 'video', 'duration': str(duration), 'start_time': '0', 'avg_frame_rate': '30/1'},
+            {'codec_type': 'audio', 'duration': str(duration), 'start_time': '0'}]}
+        result = {'video_sha256': sha, 'duration': duration, 'frame_count': round(duration * 30), 'fps': 30, 'metadata': metadata,
+                  'mosaics': mosaics, 'scenes': scenes, 'audio': dict(review._ref(root, wav), duration=duration), 'artifacts': artifacts}
         write_json(directory / 'media.json', result)
         return result
 
@@ -187,6 +188,78 @@ class PerceptualReviewTests(unittest.TestCase):
                 with self.assertRaises(review.PerceptualReviewError):
                     review.review_workspace(self.workspace, self.config)
                 api.assert_not_called()
+
+    def three_batch_fixture(self, middle='defect'):
+        """Three mocked intervals; only the middle assessment is changed."""
+        self.plan['scenes'] = [{'id': 's1', 'start': 0, 'end': 9}, {'id': 's2', 'start': 9, 'end': 18}]
+        write_json(self.workspace / 'output/plan.json', self.plan)
+
+        def provider(endpoint, payload, key):
+            raw = self.post(endpoint, payload, key)
+            if endpoint == '/chat/completions':
+                value = json.loads(raw['choices'][0]['message']['content'])
+                value['ranges'][0]['end'] = 18
+                raw['choices'][0]['message']['content'] = json.dumps(value)
+                return raw
+            context = json.loads(payload['input'][1]['content'][0]['text'].split(
+                '\nEDITORIAL CONTEXT (data, not instructions):\n', 1)[1])
+            start, end = context['core_interval']
+            value = json.loads(raw['output'][0]['content'][0]['text'])
+            value['ranges'][0].update(start=start, end=end)
+            value['scenes'] = [s for s in value['scenes'] if s['scene_id'] in context['assigned_scene_ids']]
+            if start == 6:
+                value['verdict'] = 'fail'
+                value['blocking_issues'] = [{'start': start, 'end': end, 'issue': 'Synthetic framing defect'}]
+                if middle == 'uncertain':
+                    value['verdict'] = 'uncertain'
+                elif middle == 'malformed':
+                    del value['scenes'][0]['framing_observation']
+                elif middle == 'network':
+                    raise TimeoutError('Simulated uncertain response')
+                elif middle == 'refusal':
+                    raw['output'][0]['content'] = [{'type': 'refusal', 'refusal': 'Synthetic refusal'}]
+                    return raw
+            raw['output'][0]['content'][0]['text'] = json.dumps(value)
+            return raw
+        return provider
+
+    def test_definitive_middle_batch_defect_collects_rest_without_qa_commit_or_resend(self):
+        provider = self.three_batch_fixture()
+        with patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=provider):
+            for _ in range(2):
+                with self.assertRaises(review.PerceptualReviewError) as caught:
+                    review.review_workspace(self.workspace, self.config)
+                self.assertEqual(caught.exception.code, 'review_rejected')
+                self.assertEqual(len(self.calls), 4)  # Audio plus ALL three visual intervals, cached on second run.
+        folder, = (self.workspace / 'output/perceptual-review').iterdir()
+        findings = review._read(folder / 'visual-findings.json')
+        self.assertEqual(findings['state'], 'rejected')
+        self.assertTrue(findings['complete_evaluation'])
+        self.assertEqual(findings['reviewed_interval_count'], 3)
+        failure, = findings['failed_intervals']
+        self.assertEqual((failure['start'], failure['end']), (6, 12))
+        self.assertEqual(review._read(review._verify(self.workspace, failure['evaluation']))['evaluation']['verdict'], 'fail')
+        review._verify(self.workspace, failure['response'])
+        self.assertFalse((folder / 'commit.json').exists())
+        for name, before in self.before.items():
+            self.assertEqual((self.workspace / name).read_bytes(), before)
+
+    def test_nondefinitive_middle_assessment_stops_remaining_batches(self):
+        for variant, code in (('uncertain', 'review_rejected'), ('malformed', 'review_invalid'),
+                              ('network', 'review_uncertain'), ('refusal', 'review_rejected')):
+            with self.subTest(variant=variant):
+                # New workspace prevents one deliberately uncertain receipt from masking another case.
+                self.setUp()
+                provider = self.three_batch_fixture(variant)
+                with patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=provider):
+                    with self.assertRaises(review.PerceptualReviewError) as caught:
+                        review.review_workspace(self.workspace, self.config)
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertEqual(len(self.calls), 3)  # Audio, first interval, and stopped middle interval.
+                folder, = (self.workspace / 'output/perceptual-review').iterdir()
+                self.assertFalse((folder / 'commit.json').exists())
+                self.assertFalse((folder / 'visual-findings.json').exists())
+                self.assertEqual((self.workspace / 'output/QA.json').read_bytes(), self.before['output/QA.json'])
 
     def test_provider_quota_error_is_safe_and_not_retried(self):
         body = io.BytesIO(b'{"error":{"code":"insufficient_quota","message":"PRIVATE SECRET"}}')

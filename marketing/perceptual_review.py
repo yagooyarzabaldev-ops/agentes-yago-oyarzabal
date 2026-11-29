@@ -325,8 +325,7 @@ def _evaluate(value, start, end, scene_ids=None, thumbnail_scene=None, captioned
         if (not isinstance(issue, dict) or not isinstance(issue.get('issue'), str) or not issue['issue'].strip()
                 or not start <= _number(issue.get('start')) < _number(issue.get('end')) <= end):
             _fail('review_invalid', 'La evaluación contiene un defecto sin ubicación válida.')
-    if value['verdict'] != 'pass' or value['blocking_issues']:
-        _fail('review_rejected', 'El revisor encontró defectos o información insuficiente. Se conserva su evaluación para corregir.')
+    rejected = value['verdict'] != 'pass' or bool(value['blocking_issues'])
     if scene_ids is not None:
         scenes = value.get('scenes')
         if (not isinstance(scenes, list) or len(scenes) != len(scene_ids)
@@ -334,15 +333,22 @@ def _evaluate(value, start, end, scene_ids=None, thumbnail_scene=None, captioned
             _fail('review_invalid', 'La revisión visual no coincide con las escenas enviadas.')
         for scene in scenes:
             legibility = scene.get('text_legibility')
+            if type(scene.get('subject_visible')) is not bool or legibility not in ('legible', 'illegible', 'not_applicable', 'uncertain'):
+                _fail('review_invalid', 'La evaluación de encuadre o texto no tiene un estado válido.')
             if (scene.get('subject_visible') is not True or legibility not in ('legible', 'not_applicable')
                     or (legibility == 'not_applicable' and scene['scene_id'] in captioned_ids)):
-                _fail('review_rejected', 'La revisión visual no acredita encuadres y textos utilizables.')
+                rejected = True
             if not isinstance(scene.get('framing_observation'), str) or not scene['framing_observation'].strip():
                 _fail('review_invalid', 'Falta la observación real del encuadre de una escena.')
         thumbnail = value.get('thumbnail', {})
-        if (thumbnail.get('representative') is not True or thumbnail.get('source_scene_id') != thumbnail_scene
+        if (not isinstance(thumbnail, dict) or type(thumbnail.get('representative')) is not bool
+                or not isinstance(thumbnail.get('source_scene_id'), str) or not thumbnail['source_scene_id'].strip()
                 or not isinstance(thumbnail.get('observation'), str) or not thumbnail['observation'].strip()):
-            _fail('review_rejected', 'La portada no quedó confirmada como representativa del resultado.')
+            _fail('review_invalid', 'La evaluación de portada no tiene un estado y observación válidos.')
+        if thumbnail['representative'] is not True or thumbnail['source_scene_id'] != thumbnail_scene:
+            rejected = True
+    if rejected:
+        _fail('review_rejected', 'El revisor encontró defectos o información insuficiente. Se conserva su evaluación para corregir.')
     return value
 
 
@@ -390,7 +396,16 @@ def _request(root, directory, kind, payload, inputs, key, validator):
     evaluation = folder / 'evaluation.json'
     write_json(evaluation, {'request_sha256': request_sha, 'response': _ref(root, response_path),
                             'model': raw['model'], 'usage': raw.get('usage'), 'evaluation': value})
-    validator(value)
+    try:
+        validator(value)
+    except PerceptualReviewError as error:
+        # Only a structurally valid, definitive assessment may be collected.
+        # Refusals, malformed data, incomplete coverage and uncertainty stop work.
+        if (error.code == 'review_rejected' and value.get('verdict') != 'uncertain'
+                and not any(s.get('text_legibility') == 'uncertain' for s in value.get('scenes', []))):
+            error.evaluation_ref = _ref(root, evaluation)
+            error.response_ref = _ref(root, response_path)
+        raise
     return value, _ref(root, evaluation), raw['model']
 
 
@@ -620,7 +635,7 @@ def _review_workspace(root, config, settings, key, audio_only=False):
         thumbnail_scene = prior_review.get('visual', {}).get('thumbnail', {}).get('source_scene_id')
     if thumbnail_scene not in media['scenes']:
         _fail('review_invalid', 'El plan no vincula la portada con una escena existente.')
-    visuals = []
+    visuals, failures = [], []
     for first, stop in batches:
         guard()
         start, end = media['mosaics'][first]['start'], media['mosaics'][stop - 1]['end']
@@ -644,10 +659,24 @@ def _review_workspace(root, config, settings, key, audio_only=False):
         payload = {'model': VISION_MODEL, 'store': False, 'reasoning': {'effort': VISION_REASONING},
                    'max_output_tokens': VISION_MAX_OUTPUT_TOKENS,
                    'input': [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': content}]}
-        visual, evidence, model = _request(root, directory, 'visual', payload, dict(inputs, start=start, end=end), key,
-            lambda value: _evaluate(value, start, end, ids, thumbnail_scene, captioned_ids))
+        try:
+            visual, evidence, model = _request(root, directory, 'visual', payload, dict(inputs, start=start, end=end), key,
+                lambda value: _evaluate(value, start, end, ids, thumbnail_scene, captioned_ids))
+        except PerceptualReviewError as error:
+            if error.code != 'review_rejected' or not getattr(error, 'evaluation_ref', None):
+                raise
+            failures.append({'start': start, 'end': end, 'evaluation': error.evaluation_ref,
+                             'response': error.response_ref})
+            write_json(directory / 'visual-findings.json', {'state': 'collecting_defects',
+                'video_sha256': identity['output/reel.mp4'], 'failed_intervals': failures})
+            continue
         visuals.append((visual, evidence, model))
     guard()
+    if failures:
+        write_json(directory / 'visual-findings.json', {'state': 'rejected',
+            'video_sha256': identity['output/reel.mp4'], 'failed_intervals': failures,
+            'reviewed_interval_count': len(batches), 'complete_evaluation': True})
+        _fail('review_rejected', 'Se completó la evaluación visual y se encontraron defectos. Consultá visual-findings.json; QA y entrega siguen pendientes.')
     visual_ranges, scene_observations = [], {s['id']: [] for s in plan['scenes']}
     for visual, evidence, model in visuals:
         visual_ranges.extend(dict(row, evidence=evidence) for row in visual['ranges'])
