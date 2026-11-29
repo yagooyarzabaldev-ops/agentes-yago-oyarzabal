@@ -94,6 +94,29 @@ de direcciones públicas. Los recibos, las URLs temporales y los medios quedan e
 `runtime/crm-content/<pedido>/reference/`; la sesión de Composio no entra al sandbox.
 Esta ruta no concede acceso a medios de terceros bloqueados ni usa cookies del navegador.
 
+### CLI de Codex en tareas de Windows
+
+La tarea de recuperación no hereda `CODEX_APP_RUNTIME_CLI_PATH` de la app. Sin
+resolverlo, `find_codex()` puede elegir una instalación npm antigua incompatible
+con el catálogo actual. `scripts/resolve-codex-runtime.ps1` descubre el paquete
+`OpenAI.Codex` registrado para el usuario, elige su versión vigente y verifica la
+firma Authenticode de OpenAI antes de establecer esa variable para el proceso.
+No se fija una ruta con versión ni se instala otra CLI.
+
+`activar-herramientas.ps1` utiliza esa resolución cuando la app está disponible.
+El supervisor CRM la exige antes de cada inicio, vuelve a resolver tras una
+actualización de la app y registra solo ruta, versión del paquete y estado de
+firma en `runtime/crm-content/supervisor-runtime.json`. Una instalación ausente,
+incompleta o sin firma válida impide iniciar; no cae silenciosamente a npm.
+
+La selección no modifica el modelo, la configuración de la cuenta ni el comando
+de producción: conserva `workspace-write`, red deshabilitada dentro del sandbox,
+sin aplicaciones/plugins, sin credenciales del proyecto y sin sobreescritura del
+modelo predeterminado. Verificación Windows del 29/11/2026: con la variable de la
+app eliminada del shell, se resolvió la CLI firmada `0.171.0-alpha.13.2`; la
+alternativa npm instalada era `0.128.0`. La prueba solo consultó `--version` y
+comprobó el comando; no generó contenido ni reinició productores.
+
 Verificación operativa de recuperación en Windows (29/11/2026): los extractores
 públicos no obtuvieron los dos medios elegidos; el fallback autorizado recuperó y
 decodificó completos un reel propio de 34,686708 s con audio y una imagen propia.
