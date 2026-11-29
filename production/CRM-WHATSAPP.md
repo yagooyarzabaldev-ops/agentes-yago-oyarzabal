@@ -145,3 +145,33 @@ CRM; restaurar la bandera anterior y la imagen CRM de respaldo sin borrar volúm
 Las nuevas tablas aditivas pueden quedar conservadas. En el Site, reimplantar la
 versión anterior conservando las columnas nuevas; no revertir datos ni eliminar
 archivos de pedidos. Ningún rollback habilita repetir una publicación incierta.
+
+## Biblioteca propia de originales CRM — diseño del 29/11/2026
+
+El host selecciona recursos únicamente desde `production/crm-asset-library.json`,
+un catálogo explícito de archivos propios autorizados. La primera colección es
+la oficina de agentes: diez ilustraciones distintas generadas con imagegen para
+Infinite Process, revisadas visualmente y contrastadas con sus prompts, originales
+y procedencia local. Sus imágenes permanecen fuera de Git. No se recorre la cola
+del portal ni carpetas de clientes; tampoco se consideran originales los frames
+de una referencia, motion nativo, recortes o variantes de color.
+
+La selección exige afinidad temática con la instrucción o la idea observada.
+El catálogo también ofrece esas imágenes como metáforas para RPA frente a IA y
+flujos de automatización: cada tema fija propósitos diferentes para entrada,
+reglas, interpretación, generación y control, sin imponer el guion de oficina.
+La instrucción actual tiene prioridad sobre el tema de la referencia; se comparan
+palabras completas y se respetan pedidos de imágenes nuevas o sin robots.
+Antes de copiar, se validan rutas exactas, ausencia de symlinks/junctions, hashes,
+dimensiones y procedencia. Se copian únicamente esos PNG a `assets-originales/`.
+Cada entrada del brief conserva `image_id`, origen, hash, descripción visual y
+función narrativa. La colección es una opción editorial: si no encaja, se declara
+la carencia; no se fuerza el mismo conjunto sobre cualquier contenido.
+
+El registro host `production-assets.json` queda fuera del sandbox, sin sobrescribir
+versiones previas. Su hash y los originales forman parte del fingerprint inmutable
+del brief. El control de calidad debe cotejar ese registro con los originales y
+comprobar su presencia real en el export; una declaración del child no alcanza.
+La telemetría de estas fases la emite el host. Dentro del sandbox CRM se ejecutan
+directamente los scripts disponibles, sin importar `marketing.telemetry` ni abrir
+acceso al repositorio o a sus credenciales.

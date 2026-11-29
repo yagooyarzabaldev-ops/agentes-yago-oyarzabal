@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 from .config import AppError
+from .crm_assets import prepare_original_assets
 from .instagram_reference import inspect_media
 from .portal_worker import (RESULT_SCHEMA, WORK_INSTRUCTIONS, brief_fingerprint, copy_production_sources,
                             load_json, prepare_workspace, safe_target, validate_output)
@@ -26,6 +27,35 @@ El host ya recuperó el medio real. No pedir archivos ni otra URL al usuario. Si
 capacidad indispensable, dejar needs_material con la causa interna exacta, sin inventar
 análisis, escucha, generación ni revisión. No instalar herramientas, abrir red, buscar
 credenciales, publicar ni enviar mensajes. La publicación tiene otra fase en el host.
+La actividad real de esta fase ya la registra el host. Dentro de este sandbox ejecutá
+los scripts directamente: no usar python -m marketing.telemetry, no instalar ese módulo
+ni buscarlo fuera de esta carpeta. Esta instrucción específica prevalece sobre ejemplos
+históricos de telemetría de la documentación copiada.
+"""
+
+ASSET_INSTRUCTIONS = """
+## Originales propios disponibles en este pedido CRM
+brief.original_assets enumera los originales raster propios seleccionados por el host,
+ya copiados en assets-originales/. Cada uno conserva image_id, path, sha256, origen,
+descripción visual y propósito narrativo. Abrilos y comprobá que encajan con el relato.
+Son ilustraciones propias REUTILIZADAS: no afirmar que se generaron para este pedido
+ni presentarlas como capturas de actividad real. Crear guion, composición y montaje
+propios; indicar la reutilización en output/procedencia.json y rotular la recreación.
+Conservá intactos los originales y brief.json. Transformaciones, crops, parallax,
+motion y títulos mantienen el image_id de origen y no agregan originales al conteo.
+No copiar frames de reference-media/ ni dibujar gráficos nativos para completar diez.
+Si la selección no encaja, no forzar imágenes ajenas al tema ni inventar generación.
+Si faltan los originales necesarios para cumplir el mínimo de un reel ilustrado,
+declarar needs_material con el límite concreto.
+En un reel ilustrado, QA.images debe enumerar al menos diez originales distintos con
+{image_id,path,sha256} EXACTOS de brief.original_assets. En output/plan.json incluir
+asset_usage:[{image_id,start,end}], un rango continuo por cada original contado donde
+sea protagonista reconocible en el export, con duración mínima del perfil
+visuals.shot_seconds[0] (1.5 segundos). El host comparará original y muestras reales
+del inicio, medio y final del rango: excluir transiciones donde todavía no se reconoce.
+Una miniatura, textura de fondo, archivo guardado sin usarlo o declaración no acreditan uso.
+Los campos anteriores complementan scenes y el mapa frase→imagen→función del relato.
+Estas reglas de conteo/rangos son para reels; imagen y carrusel conservan su contrato.
 """
 
 ANALYSIS_INSTRUCTIONS = CRM_RULES + """
@@ -254,6 +284,7 @@ def prepare_production(root, job, source, review, workspace, run_id):
         brief['creative_request_sha256'] = creative_evidence(job)['requestSha256']
     if kind == 'carousel':
         brief['slide_count'] = len(source['items']) if source and source['kind'] == 'carousel' else 5
+    brief.update(prepare_original_assets(root, workspace, job, review, source, run_id))
     brief['input_fingerprint'] = brief_fingerprint(brief)
     write_json(workspace / 'brief.json', brief)
     write_json(workspace / 'result-schema.json', RESULT_SCHEMA)
@@ -265,6 +296,7 @@ publication_cover {"path":"output/portada.jpg","sha256":"hash JPEG",
 ''')
     if source is None:
         rules += '\nEste es un pedido creativo sin enlace. No existe source.json ni source-review.json; desarrollar brief.json sin inventar referencia ni análisis.\n'
+    rules += ASSET_INSTRUCTIONS
     (workspace / 'AGENTS.md').write_text(rules, encoding='utf-8')
     return brief
 
