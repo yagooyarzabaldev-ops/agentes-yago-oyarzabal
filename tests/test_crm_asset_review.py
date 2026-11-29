@@ -1,6 +1,7 @@
 """Dobles de proveedor sólo para probar el gate; no acreditan percepción real."""
 import copy
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -69,11 +70,13 @@ class CrmAssetReviewTests(unittest.TestCase):
         assets = {}
         for usage in inputs['usage']:
             rows = []
-            for index in range(3):
+            indices = [math.ceil(usage['start'] * 30) + 1, math.floor((usage['start'] + usage['end']) * 30 / 2),
+                       math.ceil(usage['end'] * 30) - 2]
+            for index, frame in enumerate(indices):
                 path = folder / f'{usage["image_id"]}-{index}.jpg'
                 if not path.exists():
                     path.write_bytes(f'Synthetic decoded-frame fixture {usage["image_id"]} {index}'.encode())
-                rows.append({'frame': index, 'time': usage['start'] + index / 2, 'evidence': review._ref(host, path)})
+                rows.append({'frame': frame, 'time': frame / 30, 'evidence': review._ref(host, path)})
             assets[usage['image_id']] = rows
         manifest = {'version': 1, 'video_sha256': inputs['video_sha256'], 'usage_sha256': digest(inputs['usage']),
                     'duration': 20, 'fps': 30, 'assets': assets}
@@ -263,6 +266,145 @@ class CrmAssetReviewTests(unittest.TestCase):
                 self.run_gate()
         self.assertEqual(error.exception.code, 'review_inputs_changed')
         self.assertEqual(len(self.calls), 2)
+
+    def saved_report(self):
+        media, api = self.mocks()
+        with media, api:
+            return self.run_gate()
+
+    def validate_saved(self, report):
+        # API, writes, renderer and key access must be unreachable during adoption.
+        with (patch.object(review, '_request', side_effect=AssertionError('No API')),
+              patch.object(review, 'write_json', side_effect=AssertionError('No writes'))):
+            return review.validate_saved_reel_assets(self.workspace, report,
+                Config(root=self.root, env={}), expected_input_fingerprint=self.expected)
+
+    def final_qa_commit(self, *, extra=None):
+        qa_path = self.workspace / 'output/QA.json'
+        before = qa_path.read_bytes()
+        qa = json.loads(before)
+        qa.update(status='ready', summary='Reviewed fixture', blocking_issues=[],
+                  delivery_review={'path': 'output/revision-export.json', 'sha256': digest('fixture')},
+                  perceptual_review={'visual': 'performed', 'listening': 'performed', 'limits': 'Fixture only.'})
+        qa.update(extra or {})
+        folder = self.workspace / 'output/perceptual-review/final-fixture'
+        (folder / 'before').mkdir(parents=True)
+        (folder / 'before/output_QA.json').write_bytes(before)
+        candidate = folder / 'QA-final.json'
+        write_json(candidate, qa)
+        qa_path.write_bytes(candidate.read_bytes())
+        write_json(folder / 'commit.json', {'state': 'complete',
+            'result': {'state': 'reviewed', 'video_sha256': file_digest(self.video)},
+            'identity': {'output/reel.mp4': file_digest(self.video),
+                         'output/plan.json': file_digest(self.workspace / 'output/plan.json')},
+            'files': [{'target': 'output/QA.json', 'before_sha256': file_digest(folder / 'before/output_QA.json'),
+                       'candidate': review._ref(self.workspace, candidate)}]})
+        return folder
+
+    def test_saved_review_validates_exact_receipts_without_api_or_mutation(self):
+        report = self.saved_report()
+        before = {str(path): file_digest(path) for path in self.root.rglob('*') if path.is_file()}
+        self.assertEqual(self.validate_saved(report), report)
+        after = {str(path): file_digest(path) for path in self.root.rglob('*') if path.is_file()}
+        self.assertEqual(before, after)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_saved_review_accepts_only_legitimate_full_review_qa_fields(self):
+        report = self.saved_report()
+        self.final_qa_commit()
+        self.assertEqual(self.validate_saved(report), report)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_saved_review_rejects_nonreview_qa_change_even_with_complete_commit(self):
+        report = self.saved_report()
+        self.final_qa_commit(extra={'music_source_sha256': digest('changed music')})
+        with self.assertRaisesRegex(AppError, 'fuera de los campos'):
+            self.validate_saved(report)
+
+    def test_saved_review_rejects_qa_claim_without_backup_or_completed_commit(self):
+        report = self.saved_report()
+        folder = self.final_qa_commit()
+        marker = json.loads((folder / 'commit.json').read_text())
+        for state in ('committing', 'request_pending', 'failed'):
+            marker['state'] = state
+            write_json(folder / 'commit.json', marker)
+            with self.subTest(state=state), self.assertRaises(AppError):
+                self.validate_saved(report)
+        marker['state'] = 'complete'
+        write_json(folder / 'commit.json', marker)
+        (folder / 'before/output_QA.json').write_bytes(b'forged baseline')
+        with self.assertRaises(AppError):
+            self.validate_saved(report)
+
+    def test_saved_review_rejects_changed_source_plan_catalog_mp4_and_report(self):
+        report = self.saved_report()
+        paths = [self.root / self.brief['original_assets'][0]['source_path'],
+                 self.workspace / self.brief['original_assets'][0]['path'],
+                 self.workspace / 'output/plan.json', self.root / 'production/crm-asset-library.json',
+                 self.video, Path(report['receipt'])]
+        for path in paths:
+            original = path.read_bytes()
+            if path.suffix == '.json':
+                value = json.loads(original)
+                value['unapproved_change'] = True
+                write_json(path, value)
+            else:
+                path.write_bytes(original + b'changed')
+            with self.subTest(path=path), self.assertRaises(AppError):
+                self.validate_saved(report)
+            path.write_bytes(original)
+
+    def test_saved_review_rejects_changed_evaluation_response_manifest_or_pending_request(self):
+        report = self.saved_report()
+        evaluation = self.workspace.parent / report['evaluations'][0]['evaluation']['path']
+        for path in (evaluation, evaluation.with_name('response.json'),
+                     self.workspace.parent / report['frames']['path']):
+            original = path.read_bytes()
+            path.write_text('{}')
+            with self.subTest(path=path), self.assertRaises(AppError):
+                self.validate_saved(report)
+            path.write_bytes(original)
+        request_path = evaluation.with_name('request.json')
+        receipt = json.loads(request_path.read_text(encoding='utf-8'))
+        for state in ('request_pending', 'request_uncertain'):
+            write_json(request_path, dict(receipt, state=state))
+            with self.subTest(state=state), self.assertRaisesRegex(AppError, 'pendiente'):
+                self.validate_saved(report)
+
+    def test_saved_review_rechecks_provider_semantics_despite_rehashed_forged_approval(self):
+        report = self.saved_report()
+        host = self.workspace.parent
+        evaluation_path = host / report['evaluations'][0]['evaluation']['path']
+        response_path, request_path = evaluation_path.with_name('response.json'), evaluation_path.with_name('request.json')
+        response = json.loads(response_path.read_text(encoding='utf-8'))
+        raw = response['response']
+        value = json.loads(raw['output'][0]['content'][0]['text'])
+        value['assets'][0]['verdict'] = 'uncertain'
+        raw['output'][0]['content'][0]['text'] = json.dumps(value)
+        write_json(response_path, response)
+        receipt = json.loads(request_path.read_text(encoding='utf-8'))
+        receipt['response_sha256'] = file_digest(response_path)
+        write_json(request_path, receipt)
+        evaluation = json.loads(evaluation_path.read_text(encoding='utf-8'))
+        evaluation.update(evaluation=value, response=review._ref(host, response_path))
+        write_json(evaluation_path, evaluation)
+        report['evaluations'][0]['evaluation'] = review._ref(host, evaluation_path)
+        report_path = Path(report['receipt'])
+        write_json(report_path, {key: val for key, val in report.items() if key not in ('receipt', 'receipt_sha256')})
+        report['receipt_sha256'] = file_digest(report_path)
+        with self.assertRaisesRegex(AppError, 'verificables'):
+            self.validate_saved(report)
+
+    def test_saved_review_rejects_additional_pending_request_and_wrong_exact_receipt(self):
+        report = self.saved_report()
+        extra = Path(report['receipt']).parent / 'requests/unreconciled/request.json'
+        write_json(extra, {'state': 'request_pending'})
+        with self.assertRaisesRegex(AppError, 'adicionales'):
+            self.validate_saved(report)
+        extra.unlink()
+        forged = dict(report, receipt=str(self.workspace / 'output/report.json'))
+        with self.assertRaises(AppError):
+            self.validate_saved(forged)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg local requerido')
     def test_frame_evidence_is_decoded_from_actual_export_and_bound_by_hash(self):
