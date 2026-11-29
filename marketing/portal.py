@@ -168,11 +168,14 @@ class Portal:
         receipt_path = directory / f'thumbnail-{expected_sha}-v{script_version}.json'
         if receipt_path.is_file():
             receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-            asset_id = receipt['asset_id']
+            asset_id = receipt.get('asset_id')
+            if not asset_id:
+                raise AppError('La creación anterior de la portada quedó incierta. No se repitió.')
             ready = any(item['id'] == asset_id and item['state'] == 'ready' for item in self.get(job_id)['files'])
             if not ready:
                 raise AppError('La carga anterior de la portada está pendiente o es incierta. No se repitió.')
         else:
+            write_json(receipt_path, {'sha256': expected_sha, 'state': 'create_pending', 'script_revision': script_version})
             target = self.call(f'/jobs/{job_id}/files', {'kind': 'thumbnail', 'name': path.name,
                                                        'size': path.stat().st_size, 'scriptRevision': script_version})
             asset_id = target['id']
@@ -192,6 +195,60 @@ class Portal:
             raise AppError('La portada cargada no coincide con la imagen revisada.')
         write_json(receipt_path, {'asset_id': asset_id, 'sha256': expected_sha, 'state': 'verified'})
         return asset_id
+
+    def continue_review(self, job_id, run_id, script_path, video_sha, review_sha, superseded_preview_sha=None):
+        """Resume delivery of an already reviewed export, never generation."""
+        job_id, run_id = validate_id(job_id), validate_id(run_id)
+        if not all(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) for value in (video_sha, review_sha)):
+            raise AppError('Faltan las huellas del export y su revisión completa.')
+        script = Path(script_path).read_text(encoding='utf-8-sig').strip()
+        if not 20 <= len(script) <= 40000:
+            raise AppError('El guion revisado está vacío o excede el límite del portal.')
+        receipt_path = self.root / job_id / f'continue-review-{run_id}.json'
+        identity = {'job_id': job_id, 'run_id': run_id, 'video_sha256': video_sha,
+                    'review_sha256': review_sha, 'script_sha256': hashlib.sha256(script.encode()).hexdigest()}
+        if superseded_preview_sha is not None:
+            if not isinstance(superseded_preview_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', superseded_preview_sha):
+                raise AppError('Falta la huella del borrador que corrige la revisión editorial.')
+            identity['superseded_preview_sha256'] = superseded_preview_sha
+        previous = json.loads(receipt_path.read_text(encoding='utf-8')) if receipt_path.is_file() else None
+        if previous and any(previous.get(key) != value for key, value in identity.items()):
+            raise AppError('La continuación anterior pertenece a otro paquete. No se repitió.')
+        current = self.get(job_id)['job']
+
+        def confirmed(job):
+            completion = job.get('review_completion') or {}
+            return (job.get('id') == job_id and job.get('run_id') == run_id
+                    and job.get('state') in ('script_approved', 'delivered')
+                    and completion.get('runId') == run_id and completion.get('videoSha256') == video_sha
+                    and completion.get('reviewSha256') == review_sha
+                    and completion.get('supersededPreviewSha256') == superseded_preview_sha
+                    and completion.get('scriptRevision') == job.get('script_revision')
+                    and job.get('approved_script_revision') == job.get('script_revision')
+                    and job.get('script') == script)
+
+        if confirmed(current):
+            write_json(receipt_path, dict(identity, state='continued', script_revision=current['script_revision']))
+            return current
+        if previous:
+            raise AppError('La continuación de revisión está pendiente o incierta. No se repitió la escritura.')
+        self.pending_preview_job(current, job_id, run_id)
+        marker = dict(identity, state='continue_pending', revision=current['revision'],
+                      previous_script_revision=current['script_revision'])
+        write_json(receipt_path, marker)
+        try:
+            payload = {
+                'revision': current['revision'], 'runId': run_id, 'scriptRevision': current['script_revision'],
+                'script': script, 'videoSha256': video_sha, 'reviewSha256': review_sha}
+            if superseded_preview_sha is not None:
+                payload['supersededPreviewSha256'] = superseded_preview_sha
+            result = self.call(f'/jobs/{job_id}/continue-review', payload)['job']
+        except Exception:
+            result = self.get(job_id)['job']
+        if not confirmed(result):
+            raise AppError('No se confirmó la continuación del paquete revisado. No se repitió la escritura.')
+        write_json(receipt_path, dict(marker, state='continued', script_revision=result['script_revision']))
+        return result
 
     @staticmethod
     def pending_preview_job(job, job_id, run_id, script_revision=None):
@@ -376,12 +433,16 @@ class Portal:
         receipt_path = directory / f'upload-{sha}-v{script_version}.json'
         if receipt_path.is_file():
             receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-            asset_id = receipt['asset_id']
+            asset_id = receipt.get('asset_id')
+            if not asset_id:
+                raise AppError('La creación anterior del reel quedó incierta. No se repitió.')
             files = self.get(job_id)['files']
             asset = next((f for f in files if f['id'] == asset_id and f['state'] == 'ready'), None)
             if not asset:
                 raise AppError('Existe una carga pendiente o incierta. Revisala en el portal antes de repetirla.')
         else:
+            receipt = {'sha256': sha, 'script_revision': script_version, 'file': str(path), 'state': 'create_pending'}
+            write_json(receipt_path, receipt)
             target = self.call(f'/jobs/{job_id}/files', {'kind': 'reel', 'name': path.name, 'size': path.stat().st_size, 'scriptRevision': script_version})
             asset_id = target['id']
             receipt = {'asset_id': asset_id, 'sha256': sha, 'script_revision': script_version, 'file': str(path), 'state': 'uploading'}
@@ -407,6 +468,8 @@ class Portal:
         current = self.get(job_id)['job']
         if current.get('reel_id') == asset_id and current['state'] == 'delivered':
             return {'id': job_id, 'state': current['state'], 'asset_id': asset_id, 'sha256': sha, 'unchanged': True}
+        if receipt.get('state') == 'stage_pending':
+            raise AppError('La entrega anterior quedó incierta. No se repitió su confirmación.')
         thumbnail_sha = gate.get('thumbnail_sha256')
         thumbnail_id = self.thumbnail(job_id, path.parent / 'portada.png', script_version, thumbnail_sha)
         current = self.get(job_id)['job']
@@ -415,6 +478,8 @@ class Portal:
                    'metadataPass': True, 'streams': streams,
                    'deliveryReview': gate, 'audioReview': audio_review,
                    'humanApprovalRequired': False}
+        receipt['state'] = 'stage_pending'
+        write_json(receipt_path, receipt)
         result = self.call(f'/jobs/{job_id}/stage-reel', {'revision': current['revision'], 'assetId': asset_id, 'quality': quality,
                                                        'thumbnailId': thumbnail_id, 'thumbnailSha256': thumbnail_sha})
         write_json(receipt_path, dict(receipt, state=result['job']['state'], sha256_verified=True))

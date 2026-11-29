@@ -172,3 +172,11 @@ El control devuelve `gate_version: 1`, `passed: true`, `video_sha256`, `video_du
 Cambiar MP4, plan, roles, crops, fuentes, evidencia o portada invalida la revisión correspondiente. Una corrección exclusivamente visual puede conservar el AAC si se comprueba igualdad de paquetes; la revisión final debe vincularse al nuevo hash de export y explicar la evidencia acústica conservada. No volver a transcribir por rutina un AAC idéntico ni atribuirle una escucha que nunca ocurrió.
 
 Gerencia integra el cierre; Guion conserva duración y sentido; Referencias y Dirección visual verifican originales, aplicación y encuadres; Voz y Montaje mantienen EDL, palabras y subtítulos; Música entrega stems y procedencia; Portada/Copy reflejan el reel; Calidad registra alcance real, bloqueantes y su resolución. La autorización de entrega del portal no autoriza una publicación en redes.
+
+## Revisor automático del host
+
+Cuando el operador habilita expresamente la integración, `marketing.perceptual_review` puede completar la revisión pendiente: envía el audio íntegro decodificado del AAC a un modelo con entrada acústica y la secuencia de todos los fotogramas, ordenados y sin reducción de fps, a un modelo de visión. Añade muestras grandes por escena y portada. El registro declara `audio_model` y `model_vision`; no afirma escucha humana ni reproducción visual humana en tiempo real.
+
+Cada llamada conserva previamente una intención durable, identifica sus insumos por hash y guarda la respuesta real, modelo y consumo. El juicio debe incluir cobertura completa, observaciones y ausencia de defectos bloqueantes; un rechazo, evidencia insuficiente, JSON incompleto o respuesta incierta mantiene la entrega detenida. No se completan resultados por defecto. La revisión se vincula al export exacto y vuelve a pasar todos los controles locales; no sustituye duración, procedencia, mezcla, portada ni coherencia documental.
+
+Una edición posterior invalida las partes afectadas y requiere revisión del nuevo paquete. Los reportes anteriores se conservan. Las pruebas del código simulan las respuestas de modelos; las llamadas de producción se hacen únicamente con una integración habilitada y autorizada.

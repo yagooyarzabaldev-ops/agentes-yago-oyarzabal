@@ -1,0 +1,297 @@
+"""Provider/media doubles only: these fixtures never attest to real perception."""
+import copy
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+from marketing.config import Config
+from marketing import perceptual_review as review
+from marketing.store import file_digest, write_json
+
+
+class PerceptualReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.workspace = self.root / 'runtime/portal/workspaces/job1'
+        (self.workspace / 'output').mkdir(parents=True)
+        self.config = Config(root=self.root, env={'OPENAI_API_KEY': 'test-secret-never-log'})
+        write_json(self.config.runtime / 'portal-review.private.json', {'enabled': True})
+        brief = {'id': 'job1', 'run_id': 'run1', 'title': 'Private fixture title', 'brief': 'Fixture editorial context',
+                 'requested_duration_seconds': 6, 'references': [], 'reference_images': []}
+        import hashlib
+        brief['input_fingerprint'] = hashlib.sha256(json.dumps(brief, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        write_json(self.workspace / 'brief.json', brief)
+        (self.workspace / 'output/reel.mp4').write_bytes(b'fixture export, not playable media')
+        (self.workspace / 'output/portada.png').write_bytes(b'fixture cover, not actual image')
+        (self.workspace / 'output/guion.txt').write_text('Synthetic script for tests only.', encoding='utf-8')
+        self.plan = {'visual_mode': 'recreation', 'thumbnail_source_scene_id': 's2',
+                     'scenes': [{'id': 's1', 'start': 0, 'end': 3}, {'id': 's2', 'start': 3, 'end': 6}]}
+        write_json(self.workspace / 'output/plan.json', self.plan)
+        write_json(self.workspace / 'output/revision-export.json', {'visual': {'status': 'pending'}, 'audio': {'status': 'pending'}})
+        self.qa = {'status': 'needs_material', 'summary': 'Pending review fixture', 'visual_mode': 'recreation',
+                   'video_sha256': file_digest(self.workspace / 'output/reel.mp4'),
+                   'input_fingerprint': brief['input_fingerprint'],
+                   'blocking_issues': ['Reproducción visual continua del export', 'Escucha íntegra del AAC exportado'],
+                   'perceptual_review': {'visual': 'pending', 'listening': 'pending', 'limits': 'Fixture only'},
+                   'delivery_review': review._ref(self.workspace, self.workspace / 'output/revision-export.json')}
+        write_json(self.workspace / 'output/QA.json', self.qa)
+        write_json(self.workspace / 'result.json', {'status': 'needs_material', 'summary': 'Review pending fixture'})
+        self.before = {name: (self.workspace / name).read_bytes() for name in
+                       ('result.json', 'output/QA.json', 'output/revision-export.json', 'output/reel.mp4')}
+        self.calls = []
+
+    def prepare(self, root, directory, video, plan, sha):
+        media = directory / 'media'
+        media.mkdir(exist_ok=True)
+        wav = media / 'audio.wav'
+        wav.write_bytes(b'whole AAC decoded PCM fixture')
+        mosaics = []
+        artifacts = [review._ref(root, wav)]
+        for i in range(6):
+            image = media / f'mosaic-{i}.jpg'
+            image.write_bytes(f'frames {i*30}-{i*30+29}'.encode())
+            ref = review._ref(root, image)
+            artifacts.append(ref)
+            mosaics.append(dict(ref, first_frame=i*30, last_frame=i*30+29, start=i, end=i+1, columns=6, rows=5))
+        scenes = {}
+        for scene in plan['scenes']:
+            scenes[scene['id']] = []
+            for n, time in enumerate((scene['start'], (scene['start']+scene['end'])/2, scene['end']-1/30)):
+                image = media / f'{scene["id"]}-{n}.jpg'
+                image.write_bytes(f'large sample {scene["id"]} at {time}'.encode())
+                ref = review._ref(root, image)
+                artifacts.append(ref)
+                scenes[scene['id']].append({'time': time, 'frame': round(time*30), 'evidence': ref})
+        metadata = {'format': {'duration': '6'}, 'streams': [
+            {'codec_type': 'video', 'duration': '6', 'start_time': '0', 'avg_frame_rate': '30/1'},
+            {'codec_type': 'audio', 'duration': '6', 'start_time': '0'}]}
+        result = {'video_sha256': sha, 'duration': 6, 'frame_count': 180, 'fps': 30, 'metadata': metadata,
+                  'mosaics': mosaics, 'scenes': scenes, 'audio': dict(review._ref(root, wav), duration=6), 'artifacts': artifacts}
+        write_json(directory / 'media.json', result)
+        return result
+
+    def post(self, endpoint, payload, key):
+        self.assertEqual(key, 'test-secret-never-log')
+        pending = list((self.workspace / 'output/perceptual-review').glob('*/requests/*/request.json'))
+        self.assertTrue(any(review._read(path)['state'] == 'request_pending' for path in pending))
+        self.calls.append((endpoint, copy.deepcopy(payload)))
+        value = {'schema_version': 1, 'verdict': 'pass', 'ranges': [{'start': 0, 'end': 6,
+                 'observation': 'Explicitly synthetic model assessment for tests only.'}],
+                 'blocking_issues': [], 'limitations': 'Synthetic test fixture; no actual listening or viewing.'}
+        if endpoint == '/chat/completions':
+            return {'id': 'audio-response', 'model': review.AUDIO_MODEL, 'usage': {'input_tokens': 12},
+                    'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(value)}}]}
+        value.update(scenes=[{'scene_id': s['id'], 'subject_visible': True, 'text_legible': True,
+                              'framing_observation': 'Synthetic framing assertion.'} for s in self.plan['scenes']],
+                     thumbnail={'representative': True, 'source_scene_id': 's2', 'observation': 'Synthetic thumbnail assertion.'})
+        return {'id': 'vision-response', 'status': 'completed', 'model': review.VISION_MODEL,
+                'usage': {'input_tokens': 18}, 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(value)}]}]}
+
+    def mocks(self):
+        return patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=self.post)
+
+    def test_audio_only_sends_full_pcm_and_never_finalizes_or_repeats(self):
+        media, api = self.mocks()
+        with media, api:
+            result = review.review_audio_workspace(self.workspace, self.config)
+            self.assertEqual(result['state'], 'audio_reviewed')
+            self.assertFalse(result['delivery_ready'])
+            review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 1)
+        route, payload = self.calls[0]
+        self.assertEqual(route, '/chat/completions')
+        self.assertEqual(payload['modalities'], ['text'])
+        self.assertFalse(payload['store'])
+        content = payload['messages'][1]['content']
+        import base64
+        self.assertEqual(base64.b64decode(content[1]['input_audio']['data']), b'whole AAC decoded PCM fixture')
+        self.assertNotIn('Private fixture title', content[0]['text'])
+        self.assertIn('Do not transcribe song lyrics', content[0]['text'])
+        for name, before in self.before.items():
+            self.assertEqual((self.workspace / name).read_bytes(), before)
+
+    def test_full_review_checks_gate_preserves_backups_and_caches_paid_calls(self):
+        media, api = self.mocks()
+        with media, api:
+            review.review_audio_workspace(self.workspace, self.config)
+            outcome = review.review_workspace(self.workspace, self.config)
+            self.assertEqual(review.review_workspace(self.workspace, self.config), outcome)
+        self.assertEqual(outcome['frame_count'], 180)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(review._read(self.workspace / 'result.json')['status'], 'ready')
+        qa = review._read(self.workspace / 'output/QA.json')
+        self.assertEqual(qa['perceptual_review']['listening'], 'performed')
+        final = review._read(self.workspace / 'output/revision-export.json')
+        self.assertEqual(final['visual']['method'], 'model_vision')
+        self.assertEqual(final['audio']['method'], 'audio_model')
+        self.assertEqual((self.workspace / 'output/reel.mp4').read_bytes(), self.before['output/reel.mp4'])
+        backup = Path(outcome['receipt']).parent / 'before'
+        self.assertEqual((backup / 'output_QA.json').read_bytes(), self.before['output/QA.json'])
+        self.assertEqual((backup / 'result.json').read_bytes(), self.before['result.json'])
+        images = [x for x in self.calls[1][1]['input'][1]['content'] if x['type'] == 'input_image']
+        self.assertEqual(len(images), 13)  # 6 complete mosaics + 6 large samples + cover
+        for path in Path(outcome['receipt']).parent.rglob('*.json'):
+            self.assertNotIn('test-secret-never-log', path.read_text(encoding='utf-8'))
+
+    def test_uncertain_request_is_durable_and_never_retried(self):
+        with patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=TimeoutError()) as api:
+            for _ in range(2):
+                with self.assertRaises(review.PerceptualReviewError) as caught:
+                    review.review_workspace(self.workspace, self.config)
+                self.assertEqual(caught.exception.code, 'review_uncertain')
+            self.assertEqual(api.call_count, 1)
+        self.assertEqual((self.workspace / 'output/QA.json').read_bytes(), self.before['output/QA.json'])
+
+    def test_defect_refusal_incomplete_coverage_and_malformed_output_never_approve(self):
+        variants = ('defect', 'refusal', 'coverage', 'malformed')
+        for variant in variants:
+            # Separate caches, preserving the export and QA bytes for each case.
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temporary:
+                target = Path(temporary)
+                payload = {'model': review.AUDIO_MODEL, 'store': False, 'fixture': variant}
+                value = {'schema_version': 1, 'verdict': 'pass', 'ranges': [{'start': 0, 'end': 6, 'observation': 'Synthetic'}],
+                         'blocking_issues': [], 'limitations': 'Fixture'}
+                if variant == 'defect':
+                    value['blocking_issues'] = [{'start': 1, 'end': 2, 'issue': 'Synthetic click'}]
+                if variant == 'coverage':
+                    value['ranges'][0]['end'] = 4
+                message = {'content': 'not JSON' if variant == 'malformed' else json.dumps(value)}
+                if variant == 'refusal':
+                    message['refusal'] = 'Cannot review'
+                raw = {'model': review.AUDIO_MODEL, 'choices': [{'finish_reason': 'stop', 'message': message}]}
+                with patch.object(review, '_post', return_value=raw) as api:
+                    for _ in range(2):
+                        with self.assertRaises(review.PerceptualReviewError):
+                            review._request(target, target, 'audio', payload, {}, 'fake', lambda v: review._evaluate(v, 0, 6))
+                    self.assertEqual(api.call_count, 1)
+
+    def test_disabled_stale_inputs_and_existing_defects_never_call_provider(self):
+        for variant in ('disabled', 'video_changed', 'defect'):
+            with self.subTest(variant=variant), patch.object(review, '_post') as api:
+                write_json(self.config.runtime / 'portal-review.private.json', {'enabled': variant != 'disabled'})
+                qa = copy.deepcopy(self.qa)
+                if variant == 'video_changed':
+                    qa['video_sha256'] = 'a' * 64
+                if variant == 'defect':
+                    qa['blocking_issues'] = ['El sujeto desaparece del encuadre']
+                write_json(self.workspace / 'output/QA.json', qa)
+                with self.assertRaises(review.PerceptualReviewError):
+                    review.review_workspace(self.workspace, self.config)
+                api.assert_not_called()
+
+    def test_provider_quota_error_is_safe_and_not_retried(self):
+        body = io.BytesIO(b'{"error":{"code":"insufficient_quota","message":"PRIVATE SECRET"}}')
+        error = urllib.error.HTTPError('https://api.openai.com/v1/chat/completions', 429, 'quota', {}, body)
+        with patch('marketing.perceptual_review.urllib.request.build_opener') as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaises(review.PerceptualReviewError) as caught:
+                review._post('/chat/completions', {'model': review.AUDIO_MODEL}, 'never-print-me')
+        self.assertEqual(caught.exception.code, 'review_api_rejected')
+        self.assertNotIn('PRIVATE', str(caught.exception))
+        self.assertNotIn('never-print-me', str(caught.exception))
+        self.assertIn('saldo', str(caught.exception))
+
+    def test_new_export_never_reuses_previous_audio_review_even_with_same_pcm(self):
+        media, api = self.mocks()
+        with media, api:
+            first = review.review_audio_workspace(self.workspace, self.config)
+            (self.workspace / 'output/reel.mp4').write_bytes(b'new video export, same audio fixture')
+            qa = review._read(self.workspace / 'output/QA.json')
+            qa['video_sha256'] = file_digest(self.workspace / 'output/reel.mp4')
+            write_json(self.workspace / 'output/QA.json', qa)
+            second = review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(first['video_sha256'], second['video_sha256'])
+        self.assertNotEqual(first['evaluation']['path'], second['evaluation']['path'])
+
+    def test_tampered_cached_response_is_rejected_without_another_api_call(self):
+        media, api = self.mocks()
+        with media, api:
+            review.review_audio_workspace(self.workspace, self.config)
+            response, = (self.workspace / 'output/perceptual-review').glob('*/requests/*/response.json')
+            with response.open('a', encoding='utf-8') as stream:
+                stream.write('\n')
+            with self.assertRaises(review.PerceptualReviewError) as caught:
+                review.review_audio_workspace(self.workspace, self.config)
+        self.assertEqual(caught.exception.code, 'review_inputs_changed')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_inputs_changed_during_review_do_not_finalize(self):
+        def changing_post(*args):
+            raw = self.post(*args)
+            (self.workspace / 'output/reel.mp4').write_bytes(b'export changed during real-call simulation')
+            return raw
+        with patch.object(review, '_prepare_media', side_effect=self.prepare), patch.object(review, '_post', side_effect=changing_post):
+            with self.assertRaises(review.PerceptualReviewError) as caught:
+                review.review_workspace(self.workspace, self.config)
+        self.assertEqual(caught.exception.code, 'review_inputs_changed')
+        self.assertEqual((self.workspace / 'output/QA.json').read_bytes(), self.before['output/QA.json'])
+        self.assertEqual((self.workspace / 'result.json').read_bytes(), self.before['result.json'])
+
+    def test_interrupted_local_commit_reconciles_without_repeating_review(self):
+        original_copy = review.shutil.copyfile
+        failed = False
+
+        def interrupt_copy(source, target):
+            nonlocal failed
+            if str(target).endswith('QA.json.review.tmp') and not failed:
+                failed = True
+                raise OSError('simulated disk interruption after first report was finalized')
+            return original_copy(source, target)
+
+        media, api = self.mocks()
+        with media, api, patch.object(review.shutil, 'copyfile', side_effect=interrupt_copy):
+            with self.assertRaises(review.PerceptualReviewError) as caught:
+                review.review_workspace(self.workspace, self.config)
+            self.assertEqual(caught.exception.code, 'review_local_error')
+            result = review.review_workspace(self.workspace, self.config)
+        self.assertEqual(result['state'], 'reviewed')
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(review._read(self.workspace / 'output/QA.json')['status'], 'ready')
+
+    def test_media_preparation_preserves_every_frame_and_full_audio(self):
+        directory = self.workspace / 'output/test-media'
+        directory.mkdir()
+        commands = []
+        metadata = {'format': {'duration': '6'}, 'streams': [
+            {'codec_type': 'video', 'duration': '6', 'start_time': '0', 'avg_frame_rate': '30/1', 'nb_read_frames': '180'},
+            {'codec_type': 'audio', 'duration': '6', 'start_time': '0'}]}
+
+        def run(command, timeout=600):
+            import types
+            import wave
+            commands.append(command)
+            output = Path(command[-1])
+            if command[0] == 'ffprobe':
+                return types.SimpleNamespace(stdout=json.dumps(metadata))
+            if output.suffix == '.wav':
+                with wave.open(str(output), 'wb') as wav:
+                    wav.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
+                    wav.writeframes(b'\0' * (48000*6*4))
+            elif 'mosaic-' in str(output) or 'sample-' in str(output):
+                for number in range(1, 7):
+                    Path(str(output).replace('%05d', f'{number:05d}')).write_bytes(b'fixture raster')
+            return types.SimpleNamespace(stdout='')
+
+        video = self.workspace / 'output/reel.mp4'
+        with patch.object(review, '_run', side_effect=run):
+            manifest = review._prepare_media(self.workspace, directory, video, self.plan, file_digest(video))
+        covered = [frame for mosaic in manifest['mosaics'] for frame in range(mosaic['first_frame'], mosaic['last_frame']+1)]
+        self.assertEqual(covered, list(range(180)))
+        self.assertEqual(manifest['audio']['sample_frames'], 48000*6)
+        mosaic_command = next(c for c in commands if 'mosaic-' in c[-1])
+        self.assertIn('scale=180:320,tile=6x5:nb_frames=30:padding=0:margin=0', mosaic_command)
+        self.assertNotIn('-r', mosaic_command)
+        audio_command = next(c for c in commands if c[-1].endswith('.wav'))
+        for forbidden in ('-ss', '-t', '-ar', '-ac', '-af'):
+            self.assertNotIn(forbidden, audio_command)
+
+
+if __name__ == '__main__':
+    unittest.main()
