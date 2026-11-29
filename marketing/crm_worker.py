@@ -1,0 +1,439 @@
+"""Exclusive WhatsApp/CRM consumer sharing the established local content engine.
+
+Reference acquisition, semantic review, generation and publication are distinct stages.
+Only a persisted publishRequestId can enter the existing Composio publisher.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+from .composio_instagram import InstagramPublisher
+from .composio_instagram_image import InstagramImagePublisher
+from .config import AppError
+from .crm_portal import CrmPortal
+from .crm_production import (prepare_analysis, prepare_production, validate_source_review, validate_production)
+from .instagram_reference import InstagramResolver, ReferenceError, find_extractor
+from .portal import validate_id
+from .portal_worker import (brief_fingerprint, codex_command, find_codex, load_json, run_codex, safe_target)
+from .store import Store, file_digest, now, write_json
+from .telemetry import activity, process_probe
+
+ROOT = Path(__file__).resolve().parents[1]
+INTERVAL = 30
+
+
+def public_failure(error, stage):
+    if isinstance(error, ReferenceError) or stage in ('resolving', 'analyzing'):
+        return 'No pude leer esta publicación de Instagram.'
+    if stage == 'publishing':
+        return 'No pude confirmar la publicación de ese contenido.'
+    return 'No pude terminar ese contenido; el pedido quedó guardado.'
+
+
+def publisher_for(package, state):
+    kind = package.get('media_type', 'REELS')
+    return (InstagramImagePublisher if kind == 'IMAGE' else InstagramPublisher)(package, state)
+
+
+def publication_package(options, kind, paths):
+    target = options.get('instagram', {})
+    keys = ('account', 'instagram_user_id', 'username', 'is_ai_generated')
+    if any(key not in target for key in keys):
+        raise AppError('Falta la cuenta existente de Composio para preparar la publicación.')
+    package = {key: target[key] for key in (*keys, 'api_version') if key in target}
+    package['caption_file'] = str(paths['copy'])
+    if kind == 'image':
+        package.update(media_type='IMAGE', image=str(paths['image']))
+    else:
+        if type(target.get('share_to_feed')) is not bool:
+            raise AppError('Falta la opción de feed de la cuenta existente.')
+        package.update(media_type='REELS', video=str(paths['reel']), cover=str(paths['publication_cover']),
+                       share_to_feed=target['share_to_feed'])
+    return package
+
+
+class CrmWorker:
+    def __init__(self, portal=None, root=None, *, resolver=None, executor=run_codex,
+                 source_validator=validate_source_review, output_validator=validate_production,
+                 publisher_factory=publisher_for):
+        self.root = Path(root or ROOT).resolve()
+        self.portal = portal or CrmPortal(root=self.root)
+        self.options = self.portal.options
+        self.runtime = self.root / 'runtime/crm-content'
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        self.store = Store(self.runtime)
+        self.resolver = resolver or InstagramResolver(self.options.get('extractors'))
+        self.executor, self.source_validator, self.output_validator = executor, source_validator, output_validator
+        self.publisher_factory = publisher_factory
+        self.worker_id = uuid.uuid4().hex
+        self.pid = os.getpid()
+        self.process_identity = process_probe(self.pid)[1]
+
+    def status(self, state, **fields):
+        value = {'state': state, 'pid': self.pid, 'process_identity': self.process_identity,
+                 'worker_run_id': self.worker_id, 'updated_at': now(), **fields}
+        write_json(self.runtime / 'worker.json', value)
+
+    def stopped(self):
+        path = self.runtime / 'worker-stop.json'
+        return path.is_file() and load_json(path).get('worker_run_id') == self.worker_id
+
+    def receipt(self, job_id):
+        return safe_target(self.runtime, f"{validate_id(job_id)}/production.json")
+
+    def operation(self, job, action, run_id, **body):
+        updated = self.portal.operation(job, action, run_id, **body)['job']
+        if updated.get('id') != job['id'] or updated.get('organizationId') != self.portal.organization:
+            raise AppError('La respuesta pertenece a otro pedido u organización.')
+        return updated
+
+    def guard(self, expected, run_id, states):
+        current = self.portal.get(expected['id'])['job']
+        if (current.get('runId') != run_id or current.get('state') not in states
+                or current.get('organizationId') != self.portal.organization
+                or current.get('instagramUrl') != expected.get('instagramUrl')
+                or current.get('instructions') != expected.get('instructions')):
+            raise AppError('El pedido CRM cambió durante la producción.')
+        return current
+
+    def execute(self, executable, workspace, log_path, prompt, agent, job_id):
+        with activity(self.root, agent, 'Análisis de referencia CRM' if agent == '12-referencias' else 'Producción de contenido CRM',
+                      job_id=job_id, source='local_command'):
+            self.executor(codex_command(executable, workspace, workspace / 'result.json'),
+                          workspace, log_path, self.stopped, prompt=prompt)
+
+    def fail(self, job, run_id, record, receipt_path, error, stage):
+        record.update(state='failed', stage=stage, error_type=type(error).__name__, detail=str(error), failed_at=now())
+        write_json(receipt_path, record)
+        (receipt_path.parent / (stage + '-error.log')).write_text(traceback.format_exc(), encoding='utf-8')
+        try:
+            current = self.portal.get(job['id'])['job']
+            if current.get('runId') == run_id and current.get('state') not in ('ready', 'failed', 'published'):
+                self.operation(current, 'fail', run_id, message=public_failure(error, stage))
+        except Exception as notify_error:
+            record['failure_notification_pending'] = type(notify_error).__name__
+            write_json(receipt_path, record)
+        return {'id': job['id'], 'state': 'failed', 'message': public_failure(error, stage)}
+
+    def process_one(self, candidate):
+        job_id = validate_id(candidate['id'])
+        if candidate.get('organizationId') != self.portal.organization:
+            raise AppError('El pedido no pertenece a esta organización.')
+        if candidate.get('state') == 'publishing':
+            return self.publish_one(candidate)
+        receipt_path = self.receipt(job_id)
+        if candidate.get('state') != 'received' or receipt_path.exists():
+            return {'id': job_id, 'state': 'skipped'}
+        run_id = 'crm_' + uuid.uuid4().hex
+        record = {'id': job_id, 'runId': run_id, 'state': 'claim_pending', 'created_at': now()}
+        write_json(receipt_path, record)
+        job, stage = candidate, 'resolving'
+        try:
+            job = self.operation(candidate, 'claim', run_id)
+            if job.get('runId') != run_id or job.get('state') != 'resolving':
+                raise AppError('No se confirmó la reserva exclusiva del pedido.')
+            executable = find_codex()
+            if not executable:
+                raise AppError('Falta el ejecutor local Codex del agente de contenido.')
+            self.status('busy', job_id=job_id, phase=stage)
+            record.update(state=stage, job=job)
+            write_json(receipt_path, record)
+            source = self.resolver.resolve(job['instagramUrl'], receipt_path.parent / 'reference')
+            stage = 'analyzing'
+            job = self.operation(job, 'update', run_id, state=stage)
+            analysis = receipt_path.parent / 'analysis'
+            prepare_analysis(self.root, source, analysis)
+            analysis_source_hash = file_digest(analysis / 'source.json')
+            self.status('busy', job_id=job_id, phase=stage)
+            self.execute(executable, analysis, receipt_path.parent / 'analysis.codex.log',
+                         'Analizá el medio local de source.json siguiendo AGENTS.md; escribí source-review.json y el resultado estructurado.\n',
+                         '12-referencias', job_id)
+            if file_digest(analysis / 'source.json') != analysis_source_hash:
+                raise AppError('El manifiesto de referencia cambió durante el análisis.')
+            review, source_evidence = self.source_validator(analysis)
+            stage = 'producing'
+            job = self.operation(job, 'update', run_id, state=stage, format=source['kind'],
+                                 referenceEvidence=source_evidence, localJob='crm:' + job_id)
+            workspace = receipt_path.parent / 'production'
+            brief = prepare_production(self.root, job, source, review, workspace, run_id)
+            source_manifest_sha = file_digest(workspace / 'source.json')
+            review_sha = file_digest(workspace / 'source-review.json')
+            record.update(state=stage, kind=source['kind'], workspace=str(workspace), sourceEvidence=source_evidence,
+                          input_fingerprint=brief['input_fingerprint'])
+            write_json(receipt_path, record)
+            self.status('busy', job_id=job_id, phase=stage)
+            noun = 'imagen estática' if source['kind'] == 'image' else 'reel'
+            self.execute(executable, workspace, receipt_path.parent / 'production.codex.log',
+                         f'Producí la {noun} de brief.json siguiendo AGENTS.md y source-review.json; entregá archivos reales y el reporte estructurado.\n',
+                         '04-director-visual' if source['kind'] == 'image' else '09-montaje', job_id)
+            current_brief = load_json(workspace / 'brief.json')
+            if (brief_fingerprint(current_brief) != record['input_fingerprint']
+                    or file_digest(workspace / 'source.json') != source_manifest_sha
+                    or file_digest(workspace / 'source-review.json') != review_sha):
+                raise AppError('Las entradas cambiaron durante la producción CRM.')
+            paths, output_evidence = self.output_validator(workspace, source['kind'])
+            package = publication_package(self.options, source['kind'], paths)
+            publisher = self.publisher_factory(package, receipt_path.parent / 'publication/state.json')
+            snap = publisher.snapshot()  # Local package only: no social writes or account reads.
+            package_path = receipt_path.parent / 'publication/package.json'
+            write_json(package_path, package)
+            record.update(state='verified', outputEvidence=output_evidence, paths={key: str(path) for key, path in paths.items()},
+                          publicationFingerprint=snap['fingerprint'], package=str(package_path),
+                          package_sha256=file_digest(package_path))
+            write_json(receipt_path, record)
+            job = self.guard(job, run_id, ('producing',))
+            asset_id = self.portal.upload(job_id, run_id, source['kind'], paths[source['kind']], output_evidence['sha256'])
+            thumbnail = (self.portal.upload(job_id, run_id, 'thumbnail', paths['thumbnail'], file_digest(paths['thumbnail']))
+                         if source['kind'] == 'reel' else None)
+            body = {'kind': source['kind'], 'assetId': asset_id, 'localJob': 'crm:' + job_id,
+                    'evidence': {'source': source_evidence, 'output': {key: output_evidence[key] for key in ('sha256', 'visualReview', 'audioReview') if key in output_evidence}},
+                    'caption': Path(paths['copy']).read_text(encoding='utf-8-sig').strip(),
+                    'publicationTarget': {'platform': 'instagram', 'username': snap['username']},
+                    'publicationFingerprint': snap['fingerprint']}
+            if thumbnail:
+                body['thumbnailId'] = thumbnail
+            record.update(state='delivery_pending', result=body)
+            write_json(receipt_path, record)
+            job = self.operation(job, 'result', run_id, **body)
+            if job['state'] != 'ready':
+                raise AppError('Reels no confirmó la entrega CRM.')
+            record.update(state='ready', ready_at=now())
+            write_json(receipt_path, record)
+            return {'id': job_id, 'state': 'ready', 'kind': source['kind']}
+        except Exception as error:
+            # A lost delivery response is reconciled by read before notifying failure.
+            if record.get('state') == 'delivery_pending':
+                try:
+                    current = self.portal.get(job_id)['job']
+                    if current.get('state') == 'ready' and current.get('result', {}).get('assetId') == record['result']['assetId']:
+                        record.update(state='ready', ready_at=now())
+                        write_json(receipt_path, record)
+                        return {'id': job_id, 'state': 'ready', 'kind': record['kind']}
+                except Exception:
+                    pass
+            return self.fail(job, run_id, record, receipt_path, error, stage)
+
+    def publish_one(self, candidate):
+        job_id = validate_id(candidate['id'])
+        base = self.receipt(job_id).parent
+        receipt_path = base / 'publication/request.json'
+        request_id = candidate.get('publishRequestId')
+        if not request_id:
+            raise AppError('No hay una orden de publicación para este contenido.')
+        record = load_json(receipt_path) if receipt_path.is_file() else {
+            'id': job_id, 'runId': 'crm_publish_' + uuid.uuid4().hex, 'state': 'claim_pending',
+            'publishRequestId': request_id, 'created_at': now(), 'started_seconds': time.time()}
+        if record.get('publishRequestId') != request_id:
+            raise AppError('La orden de publicación cambió; no se repetirá un envío.')
+        if record.get('state') in ('failed', 'published'):
+            return {'id': job_id, 'state': record['state']}
+        run_id, job = record['runId'], candidate
+        write_json(receipt_path, record)
+        try:
+            if not candidate.get('runId'):
+                job = self.operation(candidate, 'claim', run_id)
+            job = self.guard(job, run_id, ('publishing',))
+            production = load_json(self.receipt(job_id))
+            if production.get('state') != 'ready' or job.get('result', {}).get('assetId') != production.get('result', {}).get('assetId'):
+                raise AppError('La orden no corresponde al borrador exacto preparado.')
+            package_path = Path(production['package'])
+            if (not package_path.resolve().is_relative_to(base.resolve())
+                    or file_digest(package_path) != production.get('package_sha256')):
+                raise AppError('El paquete de publicación cambió desde la vista previa.')
+            package = load_json(package_path)
+            publisher = self.publisher_factory(package, base / 'publication/state.json')
+            fingerprint = production['publicationFingerprint']
+            if publisher.snapshot()['fingerprint'] != fingerprint or job.get('result', {}).get('publicationFingerprint') != fingerprint:
+                raise AppError('La cuenta, el copy o el archivo cambiaron desde la autorización.')
+            self.status('busy', job_id=job_id, phase='publishing')
+            # This is the only social-writing call, reachable only from a real CRM command.
+            with activity(self.root, '08-publicador', 'Publicación CRM autorizada por WhatsApp', job_id=job_id, source='local_command'):
+                result = publisher.publish(fingerprint)
+            if result.get('state') in ('published_verified', 'already_published'):
+                if not result.get('published_url') or not result.get('media_id'):
+                    raise AppError('La publicación existente necesita reconciliar su ID.')
+                job = self.operation(job, 'published', run_id, publicationUrl=result['published_url'],
+                                     externalId=result['media_id'], publicationFingerprint=fingerprint)
+                record.update(state='published', publication=result, published_at=now())
+            elif result.get('state') == 'processing':
+                if time.time() - record['started_seconds'] > 300:
+                    raise AppError('Instagram continúa procesando el contenedor; conservar su ID y revisar sin repetirlo.')
+                record.update(state='processing', next_poll=time.time() + 60, container_id=result.get('container_id'))
+            else:
+                raise AppError('El publicador no confirmó una operación verificable.')
+            write_json(receipt_path, record)
+            return {'id': job_id, 'state': record['state']}
+        except Exception as error:
+            try:
+                current = self.portal.get(job_id)['job']
+                if current.get('state') == 'published':
+                    record.update(state='published', published_at=now())
+                    write_json(receipt_path, record)
+                    return {'id': job_id, 'state': 'published'}
+            except Exception:
+                pass
+            return self.fail(job, run_id, record, receipt_path, error, 'publishing')
+
+    def once(self):
+        # The worker lock excludes an active sibling. A previous crashed generation is
+        # reconciled, never rerun from scratch or silently left claimed forever.
+        for path in sorted(self.runtime.glob('*/production.json')):
+            record = load_json(path)
+            if record.get('state') in ('ready', 'failed') and not record.get('failure_notification_pending'):
+                continue
+            current = self.portal.get(record['id'])['job']
+            expected_result = record.get('result', {})
+            if (current.get('state') in ('ready', 'publishing', 'published') and expected_result.get('assetId')
+                    and current.get('result', {}).get('assetId') == expected_result['assetId']
+                    and current.get('result', {}).get('sha256') == record.get('outputEvidence', {}).get('sha256')):
+                record.update(state='ready', reconciled_at=now())
+                record.pop('failure_notification_pending', None)
+                write_json(path, record)
+                continue
+            if current.get('state') == 'failed':
+                record.update(state='failed', reconciled_at=now())
+                record.pop('failure_notification_pending', None)
+                write_json(path, record)
+                continue
+            run_id = record['runId']
+            if current.get('state') == 'received' and not current.get('runId'):
+                current = self.operation(current, 'claim', run_id)
+            if current.get('runId') == run_id and current.get('state') in ('resolving', 'analyzing', 'producing'):
+                error = AppError('La ejecución local se interrumpió; se conserva el material sin regenerar automáticamente.')
+                return self.fail(current, run_id, record, path, error, record.get('stage', record.get('state', 'producing')))
+            record.update(state='failed', detail='El pedido cambió de ejecución; requiere reconciliación del operador.', reconciled_at=now())
+            write_json(path, record)
+        # Claimed publications are absent from the unclaimed remote list. Continue only
+        # our own durable receipt; never create another social container after a crash.
+        for path in sorted(self.runtime.glob('*/publication/request.json')):
+            receipt = load_json(path)
+            if receipt.get('failure_notification_pending'):
+                current = self.portal.get(receipt['id'])['job']
+                if current.get('state') in ('failed', 'published'):
+                    receipt.update(state=current['state'], reconciled_at=now())
+                    receipt.pop('failure_notification_pending', None)
+                    write_json(path, receipt)
+                    return {'id': receipt['id'], 'state': receipt['state']}
+                if current.get('state') == 'publishing' and current.get('runId') == receipt['runId']:
+                    # Retry only the status notification. Never retry the social write.
+                    self.operation(current, 'fail', receipt['runId'], message=public_failure(AppError('pending'), 'publishing'))
+                    receipt.pop('failure_notification_pending', None)
+                    write_json(path, receipt)
+                    return {'id': receipt['id'], 'state': 'failed'}
+                continue
+            if receipt.get('state') in ('processing', 'claim_pending') and receipt.get('next_poll', 0) <= time.time():
+                job = self.portal.get(receipt['id'])['job']
+                if job.get('state') == 'publishing':
+                    return self.publish_one(job)
+        for job in self.portal.list():
+            if self.stopped():
+                break
+            if job['state'] == 'publishing' or not self.receipt(job['id']).exists():
+                return self.process_one(job)
+        return {'state': 'idle'}
+
+    def run(self, once=False):
+        with self.store.lock('crm-worker'):
+            self.status('idle')
+            try:
+                while not self.stopped():
+                    try:
+                        result = self.once()
+                        self.status('idle', last_result=result)
+                    except Exception as error:
+                        self.status('blocked', message='La conexión CRM requiere revisión técnica.', error_type=type(error).__name__)
+                        (self.runtime / 'worker-error.log').write_text(traceback.format_exc(), encoding='utf-8')
+                    if once:
+                        break
+                    for _ in range(INTERVAL):
+                        if self.stopped():
+                            break
+                        time.sleep(1)
+            finally:
+                self.status('stopped')
+
+
+def read_status(root=ROOT):
+    path = Path(root) / 'runtime/crm-content/worker.json'
+    if not path.is_file():
+        return {'state': 'not_started', 'running': False}
+    value = load_json(path)
+    alive, identity = process_probe(value.get('pid'))
+    value['running'] = alive is True and bool(identity) and identity == value.get('process_identity') and value.get('state') != 'stopped'
+    if not value['running'] and value['state'] != 'stopped':
+        value['state'] = 'interrupted'
+    return value
+
+
+def check(root=ROOT):
+    portal = CrmPortal(root=root)
+    extractors = {name: bool(find_extractor(name, portal.options.get('extractors', {}).get(name))) for name in ('gallery-dl', 'yt-dlp')}
+    result = {'channel': 'crm', 'organizationId': portal.organization, 'codex': bool(find_codex()),
+              'ffmpeg': bool(shutil.which('ffmpeg')), 'ffprobe': bool(shutil.which('ffprobe')), 'extractors': extractors,
+              'publication_configured': all(key in portal.options.get('instagram', {}) for key in ('account', 'instagram_user_id', 'username', 'is_ai_generated')),
+              'remote_queue_reachable': isinstance(portal.list(), list)}
+    result['ready'] = all(result[key] for key in ('codex', 'ffmpeg', 'ffprobe', 'publication_configured', 'remote_queue_reachable')) and extractors['gallery-dl']
+    result['note'] = 'Verifica herramientas y conexión; no genera, no publica y no acredita lectura de una publicación concreta.'
+    return result
+
+
+def start(root=ROOT):
+    root = Path(root)
+    status = read_status(root)
+    if status['running']:
+        return status
+    capabilities = check(root)
+    if not capabilities['ready']:
+        raise AppError('Faltan herramientas o conexión para iniciar el canal CRM; ejecutá check.')
+    runtime = root / 'runtime/crm-content'
+    runtime.mkdir(parents=True, exist_ok=True)
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
+    with (runtime / 'worker.log').open('a', encoding='utf-8') as output:
+        process = subprocess.Popen([sys.executable, '-m', 'marketing.crm_worker', 'run'], cwd=root,
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=output, creationflags=flags,
+                                   start_new_session=os.name != 'nt')
+    for _ in range(50):
+        status = read_status(root)
+        if status['running']:
+            return status
+        if process.poll() is not None:
+            raise AppError('El ejecutor CRM no pudo iniciarse; revisar runtime/crm-content/worker.log.')
+        time.sleep(.1)
+    raise AppError('El inicio del ejecutor CRM quedó sin confirmar; consultá status antes de repetirlo.')
+
+
+def stop(root=ROOT):
+    status = read_status(root)
+    if status['running']:
+        write_json(Path(root) / 'runtime/crm-content/worker-stop.json', {'worker_run_id': status['worker_run_id'], 'requested_at': now()})
+        return {'state': 'stop_requested', 'pid': status['pid']}
+    return status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('check', 'start', 'stop', 'status', 'run', 'once'))
+    args = parser.parse_args(argv)
+    try:
+        if args.action in ('run', 'once'):
+            CrmWorker().run(once=args.action == 'once')
+            return 0
+        result = {'check': check, 'start': start, 'stop': stop, 'status': read_status}[args.action]()
+        print(json.dumps(result, ensure_ascii=False))
+        return 1 if args.action == 'check' and not result['ready'] else 0
+    except AppError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

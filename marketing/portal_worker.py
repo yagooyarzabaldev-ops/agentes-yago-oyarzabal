@@ -372,7 +372,8 @@ def brief_fingerprint(brief):
                                      ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def prepare_workspace(root, snapshot, workspace, run_id):
+def copy_production_sources(root, workspace):
+    """Copy the existing toolchain and contracts, without runtime or credentials."""
     root, workspace = Path(root).resolve(), Path(workspace)
     if workspace.exists():
         raise AppError('Ya existe un espacio de producción. No se reinicia una ejecución incierta.')
@@ -395,8 +396,15 @@ def prepare_workspace(root, snapshot, workspace, run_id):
                 target = safe_target(workspace, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
+
+
+def prepare_workspace(root, snapshot, workspace, run_id, *, namespace='portal'):
+    if namespace not in ('portal', 'crm-content'):
+        raise AppError('Canal de producción inválido.')
+    root, workspace = Path(root).resolve(), Path(workspace)
+    copy_production_sources(root, workspace)
     job_id = validate_id(snapshot['job']['id'])
-    material_root = safe_target(root, f'runtime/portal/{job_id}/material')
+    material_root = safe_target(root, f'runtime/{namespace}/{job_id}/material')
     files = []
     for value in snapshot.get('local_files', []):
         source = Path(value)
@@ -411,7 +419,7 @@ def prepare_workspace(root, snapshot, workspace, run_id):
                       'id': original.get('id', source.stem), 'name': original.get('name', source.name),
                       'role': 'music' if (snapshot.get('selected_music') or {}).get('asset_id') == source.stem else 'source'})
     reference_images = []
-    reference_root = safe_target(root, f'runtime/portal/{job_id}/references')
+    reference_root = safe_target(root, f'runtime/{namespace}/{job_id}/references')
     for item in snapshot.get('local_reference_images', []):
         if not isinstance(item, dict):
             raise AppError('Referencia local inválida.')
@@ -434,7 +442,7 @@ def prepare_workspace(root, snapshot, workspace, run_id):
         if not isinstance(selected, dict):
             raise AppError('Falta la música específica elegida para este pedido; no se reemplaza por la predeterminada.')
         music = Path(selected.get('path', '')).resolve()
-        allowed_root = safe_target(root, f'runtime/portal/{job_id}')
+        allowed_root = safe_target(root, f'runtime/{namespace}/{job_id}')
         if not music.is_relative_to(allowed_root) or not music.is_file() or file_digest(music) != selected.get('sha256'):
             raise AppError('La música elegida no pertenece a este pedido o cambió su huella.')
         safe_target(allowed_root, music.relative_to(allowed_root).as_posix())
@@ -487,14 +495,14 @@ def stop_child(process):
         process.wait(timeout=10)
 
 
-def run_codex(command, workspace, log_path, should_stop=lambda: False, timeout=TIMEOUT):
+def run_codex(command, workspace, log_path, should_stop=lambda: False, timeout=TIMEOUT, *, prompt=None):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     with Path(log_path).open('w', encoding='utf-8') as log:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                    text=True, encoding='utf-8', cwd=workspace, env=clean_environment(),
                                    creationflags=flags, start_new_session=os.name != 'nt')
         try:
-            process.stdin.write('Producí el reel solicitado en brief.json siguiendo AGENTS.md. Entregá los archivos reales y el reporte final estructurado.\n')
+            process.stdin.write(prompt or 'Producí el reel solicitado en brief.json siguiendo AGENTS.md. Entregá los archivos reales y el reporte final estructurado.\n')
             process.stdin.close()
             deadline = time.monotonic() + timeout
             while process.poll() is None:
@@ -1284,3 +1292,4 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
