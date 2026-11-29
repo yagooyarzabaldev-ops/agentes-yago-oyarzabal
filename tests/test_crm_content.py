@@ -38,6 +38,19 @@ def fixture_image(path, color='purple', size='1080x1350'):
     return path
 
 
+def fixture_asset_review(workspace, config=None, *, expected_input_fingerprint):
+    """Synthetic reviewer double; the host receipt and MP4 hashes remain real."""
+    report = {'version': 1, 'state': 'verified', 'approved': True,
+              'video_sha256': file_digest(workspace / 'output/reel.mp4'),
+              'input_fingerprint': expected_input_fingerprint, 'unique_originals': 10,
+              'asset_ids': [f'fixture-original-{index}' for index in range(10)],
+              'method': 'model_vision_source_comparison',
+              'fixture': 'Synthetic mocked review, no model perception performed.'}
+    receipt = workspace.parent / 'crm-asset-review/fixture/report.json'
+    write_json(receipt, report)
+    return {**report, 'receipt': str(receipt), 'receipt_sha256': file_digest(receipt)}
+
+
 def fixture_source(directory, kind='image', audio=False):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ('reference.jpg' if kind == 'image' else 'reference.mp4')
@@ -506,6 +519,7 @@ class CrmWorkerTests(unittest.TestCase):
                      'copy': workspace / 'output/copy.txt', 'publication_cover': workspace / 'output/portada.jpg'}
             return paths, {'sha256': file_digest(paths['reel']), 'visualReview': True, 'audioReview': True}
         self.worker.executor, self.worker.output_validator = executor, validator
+        self.worker.asset_reviewer = fixture_asset_review
         self.assertEqual(self.generate()['kind'], 'reel')
         self.assertEqual(self.portal.uploads, ['reel', 'thumbnail'])
         self.assertIn('reel', self.calls[-1][1])

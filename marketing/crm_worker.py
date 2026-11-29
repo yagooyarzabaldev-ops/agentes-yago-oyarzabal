@@ -78,7 +78,7 @@ def private_carousel_snapshot(package):
 class CrmWorker:
     def __init__(self, portal=None, root=None, *, resolver=None, executor=run_codex,
                  source_validator=validate_source_review, output_validator=validate_production,
-                 publisher_factory=publisher_for, audio_reviewer=review_reference_audio):
+                 publisher_factory=publisher_for, audio_reviewer=review_reference_audio, asset_reviewer=None):
         self.root = Path(root or ROOT).resolve()
         self.portal = portal or CrmPortal(root=self.root)
         self.options = self.portal.options
@@ -90,6 +90,7 @@ class CrmWorker:
         self.executor, self.source_validator, self.output_validator = executor, source_validator, output_validator
         self.publisher_factory = publisher_factory
         self.audio_reviewer = audio_reviewer
+        self.asset_reviewer = asset_reviewer
         self.worker_id = uuid.uuid4().hex
         self.pid = os.getpid()
         self.process_identity = process_probe(self.pid)[1]
@@ -154,6 +155,46 @@ class CrmWorker:
             record['failure_notification_pending'] = type(notify_error).__name__
             write_json(receipt_path, record)
         return {'id': job['id'], 'state': 'failed', 'message': public_failure(error, stage)}
+
+    @staticmethod
+    def assert_asset_review(report, workspace, fingerprint, video_sha256=None):
+        """El recibo del host y el export exacto mantienen unidas sus evidencias."""
+        if (not isinstance(report, dict) or report.get('version') != 1
+                or report.get('state') != 'verified' or report.get('approved') is not True
+                or report.get('input_fingerprint') != fingerprint
+                or report.get('method') != 'model_vision_source_comparison'):
+            raise AppError('La revisión de originales no está verificada para este pedido CRM.')
+        asset_ids = report.get('asset_ids')
+        if (not isinstance(asset_ids, list) or not all(isinstance(item, str) and item for item in asset_ids)
+                or type(report.get('unique_originals')) is not int or report['unique_originals'] < 10
+                or len(asset_ids) != report['unique_originals'] or len(set(asset_ids)) != report['unique_originals']):
+            raise AppError('El reel no acredita diez originales distintos revisados en el export.')
+        for field in ('video_sha256', 'receipt_sha256'):
+            value = report.get(field)
+            if not isinstance(value, str) or len(value) != 64 or any(char not in '0123456789abcdef' for char in value):
+                raise AppError('La revisión de originales no tiene hashes verificables.')
+        if video_sha256 is not None and report['video_sha256'] != video_sha256:
+            raise AppError('El MP4 cambió después de revisar sus originales; no se entrega.')
+        try:
+            receipt = Path(report['receipt']).resolve()
+            expected = (Path(workspace).parent / 'crm-asset-review').resolve()
+            if not receipt.is_relative_to(expected) or not receipt.is_file() or file_digest(receipt) != report['receipt_sha256']:
+                raise AppError('El recibo privado de originales cambió o no pertenece al host de este pedido.')
+        except (KeyError, TypeError, ValueError, OSError):
+            raise AppError('Falta el recibo privado verificable de los originales del reel.') from None
+
+    def review_original_assets(self, workspace, record, receipt_path, job_id):
+        reviewer = self.asset_reviewer
+        if reviewer is None:
+            from .crm_asset_review import review_reel_assets
+            reviewer = review_reel_assets
+        with activity(self.root, '11-control-calidad', 'Contraste de originales con el reel CRM exportado',
+                      job_id=job_id, source='local_command'):
+            report = reviewer(workspace, config=Config(root=self.root), expected_input_fingerprint=record['input_fingerprint'])
+        self.assert_asset_review(report, workspace, record['input_fingerprint'], file_digest(workspace / 'output/reel.mp4'))
+        record['originalAssetsReview'] = report
+        write_json(receipt_path, record)
+        return report
 
     def process_one(self, candidate):
         job_id = validate_id(candidate['id'])
@@ -226,15 +267,27 @@ class CrmWorker:
                     or source and (file_digest(workspace / 'source.json') != source_manifest_sha
                                    or file_digest(workspace / 'source-review.json') != review_sha)):
                 raise AppError('Las entradas cambiaron durante la producción CRM.')
+            original_assets_review = None
             try:
                 paths, output_evidence = self.output_validator(workspace, kind)
             except AppError as error:
                 if kind != 'reel' or getattr(error, 'code', '') != 'review_pending':
                     raise
+                # Antes de consumir revisión audiovisual completa, acreditar las fuentes
+                # autorizadas y su aparición real en el export. needs_material no entra aquí.
+                original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
                 from .perceptual_review import review_workspace
                 with activity(self.root, '11-control-calidad', 'Revisión completa del reel CRM exportado', job_id=job_id, source='local_command'):
                     review_workspace(workspace, config=Config(root=self.root))
                 paths, output_evidence = self.output_validator(workspace, kind)
+            if kind == 'reel':
+                if original_assets_review is None:
+                    original_assets_review = self.review_original_assets(workspace, record, receipt_path, job_id)
+                self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
+                if file_digest(paths['reel']) != original_assets_review['video_sha256']:
+                    raise AppError('El MP4 exportado ya no coincide con la revisión de originales.')
+                output_evidence = {**output_evidence, 'originalAssetsReview': original_assets_review,
+                                   'originalAssetsReviewSha256': original_assets_review['receipt_sha256']}
             package = publication_package(self.options, kind, paths)
             snap = (private_carousel_snapshot(package) if kind == 'carousel' else
                     self.publisher_factory(package, receipt_path.parent / 'publication/state.json').snapshot())
@@ -246,6 +299,11 @@ class CrmWorker:
                           package_sha256=file_digest(package_path))
             write_json(receipt_path, record)
             job = self.guard(job, run_id, ('producing',))
+            if kind == 'reel':
+                # Comprobar también después de preparar el paquete y consultar el estado remoto.
+                self.assert_asset_review(original_assets_review, workspace, record['input_fingerprint'], output_evidence['sha256'])
+                if file_digest(paths['reel']) != original_assets_review['video_sha256']:
+                    raise AppError('El MP4 cambió antes de la carga; se conserva sin entregar.')
             asset_id = self.portal.upload(job_id, run_id, kind, paths[kind], output_evidence['sha256'])
             thumbnail = (self.portal.upload(job_id, run_id, 'thumbnail', paths['thumbnail'], file_digest(paths['thumbnail']))
                          if kind == 'reel' else None)
