@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+import unicodedata
 import wave
 
 from .config import AppError, Config
@@ -541,6 +542,63 @@ def _finish_commit(root, directory):
     return marker['result']
 
 
+def _pending_review_modality(issue):
+    """Reconoce sólo dependencias de revisión, nunca defectos por su prefijo.
+
+    El objeto cerrado es el contrato preferido para nuevos productores. La
+    gramática de texto conserva paquetes anteriores, pero consume TODAS sus
+    cláusulas: una frase mixta o desconocida sigue siendo bloqueante.
+    """
+    if isinstance(issue, dict):
+        if (set(issue) == {'code', 'modality', 'dependency'} and issue.get('code') == 'review_pending'
+                and issue.get('dependency') == 'host_perceptual_review' and issue.get('modality') in ('visual', 'audio')):
+            return 'visual' if issue['modality'] == 'visual' else 'listening'
+        return None
+    if not isinstance(issue, str) or not 1 <= len(issue) <= 1500:
+        return None
+    text = ' '.join(''.join(c for c in unicodedata.normalize('NFD', issue.casefold())
+                           if not unicodedata.combining(c)).split())
+    parts = re.split(r'\.\s*', text.rstrip('.'))
+    if not 1 <= len(parts) <= 2 or any(not part for part in parts):
+        return None
+    prefix = (r'(?:(?:falta(?: completar| realizar| finalizar)?|queda pendiente(?: de)?|esta pendiente(?: de)?|'
+              r'pendiente(?: de)?(?: completar| realizar)?|no se (?:ha )?(?:realizado|completado)) (?:la |el |una |un )?)?')
+    quality = r'(?: (?:continua|continuo|completa|completo|integra|integro|perceptual))*'
+    pending = r'(?: (?:pendiente|no realizada|no realizado|no completada|no completado))?'
+    targets = {
+        'visual': r'(?:mp4|video|export|exportacion|archivo(?: de video)?)(?: (?:final|exacto|exacta|completo|completa|exportado|exportada))*',
+        'listening': r'(?:aac|audio|wav|mezcla|pista(?: aac| de audio)?|archivo(?: de audio)?)(?: (?:final|exacto|exacta|completo|completa|exportado|exportada|integra))*',
+    }
+    heads = {
+        'visual': r'(?:revision (?:visual|de imagen)|reproduccion visual|recorrido visual|visualizacion|inspeccion visual)',
+        'listening': r'(?:escucha|revision (?:acustica|auditiva|del audio)|analisis acustico)',
+    }
+    unavailable = (r'(?:(?:el entorno|este entorno|el sandbox|la sesion) )?'
+                   r'(?:no dispone de|no cuenta con|no tiene|carece de|no hay|no dispongo de|no cuento con) '
+                   r'(?:una |un )?(?:capacidad|herramienta|modelo|reproductor)(?: local)?(?: habilitada| habilitado| disponible)?')
+    tools = {'visual': r'(?: de (?:reproduccion|vision|revision visual))?(?: o (?:un )?modelo visual)?',
+             'listening': r'(?: de (?:escucha|audio|revision acustica))?(?: o (?:un )?modelo acustico)?'}
+    sample_note = (r'se (?:revisaron|analizaron|inspeccionaron) (?:solo |solamente )?[1-9]\d{0,4} '
+                   r'(?:fotogramas|muestras)(?: (?:del|de la) (?:export|mp4|video|exportacion)(?: final| exacto)?)?')
+    for modality in ('visual', 'listening'):
+        task = heads[modality] + quality + pending + r'(?: (?:del|de la) ' + targets[modality] + r')?' + pending
+        capability = unavailable + tools[modality] + r' para (?:(?:revisar|escuchar|analizar) (?:el |la )?' + targets[modality] + r'|(?:realizar|completar) (?:el |la )?' + task + r')'
+        if (re.fullmatch(prefix + task, parts[0]) or re.fullmatch(capability, parts[0])):
+            if len(parts) == 1 or modality == 'visual' and re.fullmatch(sample_note, parts[1]):
+                return modality
+    return None
+
+
+def _check_pending_dependencies(qa):
+    issues, perceptual = qa.get('blocking_issues', []), qa.get('perceptual_review', {})
+    if not isinstance(issues, list) or not isinstance(perceptual, dict):
+        _fail('review_rejected', 'El paquete conserva defectos previos que no son una revisión pendiente.')
+    for issue in issues:
+        modality = _pending_review_modality(issue)
+        if modality is None or perceptual.get(modality) != 'pending':
+            _fail('review_rejected', 'El paquete conserva defectos previos que no son una revisión pendiente.')
+
+
 def review_workspace(workspace, config=None):
     """Review existing media and finalize QA only after complete, evidenced success.
 
@@ -598,10 +656,7 @@ def _review_workspace(root, config, settings, key, audio_only=False):
     if (brief.get('input_fingerprint') != expected or qa.get('input_fingerprint') != expected
             or qa.get('video_sha256') != identity['output/reel.mp4']):
         _fail('review_inputs_changed', 'QA, brief y export no corresponden a los mismos insumos.')
-    prior_issues = qa.get('blocking_issues', [])
-    pending = r'^(?:escucha.*(?:íntegra|integra|completa)|reproducci[oó]n visual continua|revisi[oó]n (?:visual|ac[uú]stica|de imagen|del audio).*(?:pendiente|completa))'
-    if not isinstance(prior_issues, list) or any(not isinstance(issue, str) or not re.search(pending, issue, re.I) for issue in prior_issues):
-        _fail('review_rejected', 'El paquete conserva defectos previos que no son una revisión pendiente.')
+    _check_pending_dependencies(qa)
     original_hashes = {name: file_digest(paths[name]) for name in ('result.json', 'output/QA.json')}
     media = _prepare_media(root, directory, paths['output/reel.mp4'], plan, identity['output/reel.mp4'])
     duration = media['duration']

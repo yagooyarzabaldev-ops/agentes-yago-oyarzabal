@@ -175,3 +175,45 @@ comprobar su presencia real en el export; una declaración del child no alcanza.
 La telemetría de estas fases la emite el host. Dentro del sandbox CRM se ejecutan
 directamente los scripts disponibles, sin importar `marketing.telemetry` ni abrir
 acceso al repositorio o a sus credenciales.
+
+`marketing.crm_asset_review` ejecuta ese control desde el host antes de subir el
+reel. Contrasta catálogo, registro, brief, SHA-256 y diez originales distintos;
+valida los intervalos declarados y extrae tres muestras reales por original del
+MP4 definitivo. El revisor visual existente compara cada original con esas
+muestras en dos lotes de cinco: exige presencia reconocible, visibilidad útil y
+función narrativa. Un rechazo, una respuesta incierta o un cambio de archivo
+bloquea la entrega. Los recibos y cachés quedan fuera del sandbox, vinculados al
+hash del MP4 y del brief; no se reintenta a ciegas una llamada incierta.
+
+Esta comparación por muestras complementa la revisión visual y acústica del
+export completo. No acredita reproducción humana continua. El worker vuelve a
+validar el recibo y el hash antes de subir; imágenes y carruseles no reciben la
+regla de diez originales propia del video.
+
+Validación Windows tras estos cambios: 456 pruebas en 337,284 s, sin fallos y una
+omisión por permisos de creación de symlinks. Las comprobaciones reales de
+junctions y las defensas de rutas sí pasaron. Los tests de modelos usan respuestas
+simuladas; la aprobación de una producción real requiere recibos separados.
+
+### Dependencias de revisión frente a defectos
+
+El productor CRM deja el export pendiente cuando termina el montaje pero aún no
+se ejecutó el revisor del host. Para evitar depender de cómo redacta ese estado,
+usa objetos cerrados `review_pending`, modalidad `visual|audio` y dependencia
+`host_perceptual_review`. El estado perceptual de esa modalidad debe seguir
+`pending`. Las dependencias reales de material y los defectos conservan entradas
+propias que bloquean la entrega.
+
+El revisor admite también expresiones anteriores de revisión pendiente mediante
+una gramática acotada de frase completa. No basta con empezar por «escucha
+completa»: cláusulas añadidas sobre distorsión, recortes u otros defectos se
+rechazan antes de extraer medios o llamar al proveedor. Esta corrección surgió
+de una prueba real cuyo montaje y diez originales aprobaron, pero cuyo aviso de
+revisión pendiente se había clasificado como defecto. Se conserva esa evidencia;
+`Regeneralo` crea una versión hija normal, sin editar el QA fallido ni heredar
+autorizaciones. Esa vía vuelve a producir y puede consumir nuevas llamadas.
+
+Regresión final de esta corrección: 460 pruebas en 234,689 s, 459 aprobadas y
+la misma omisión por permisos de symlinks. Las 23 pruebas focales del revisor,
+`marketing style` y `git diff --check` aprobaron. Los casos mixtos conservan el
+QA y el resultado anteriores y no llegan al proveedor.

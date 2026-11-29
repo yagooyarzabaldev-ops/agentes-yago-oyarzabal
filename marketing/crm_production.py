@@ -293,6 +293,15 @@ Para esta entrega CRM, además de portada.png, exportá output/portada.jpg (JPEG
 para el publicador Composio existente. Revisá ambos exports de portada. Registrá en QA.json
 publication_cover {"path":"output/portada.jpg","sha256":"hash JPEG",
 "visualReview":true,"summary":"observaciones de la portada JPEG efectivamente revisada"}.
+El host dispone de una fase separada de revisión audiovisual. Si el export está
+terminado y sólo falta esa revisión, conservar status=needs_material, describir
+el pendiente en summary y perceptual_review.visual/listening=pending. En
+blocking_issues usar objetos cerrados por modalidad pendiente:
+{"code":"review_pending","modality":"visual","dependency":"host_perceptual_review"}
+y/o {"code":"review_pending","modality":"audio","dependency":"host_perceptual_review"}.
+No declarar performed desde este sandbox sin evidencia. Cualquier defecto real,
+material ausente o limitación adicional debe conservarse también como texto en
+blocking_issues; jamás ocultarlo dentro de un objeto de revisión pendiente.
 ''')
     if source is None:
         rules += '\nEste es un pedido creativo sin enlace. No existe source.json ni source-review.json; desarrollar brief.json sin inventar referencia ni análisis.\n'
