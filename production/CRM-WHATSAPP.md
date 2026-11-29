@@ -53,7 +53,7 @@ Se admiten enlaces HTTPS `/p/`, `/reel/`, `/reels/`, `/tv/` y `/share/` resolubl
 
 El análisis ocurre dentro del workspace de producción existente, con los medios ya descargados. La extracción se ejecuta antes del sandbox; no se abre acceso de red al agente ni se le copian las credenciales del host. La referencia se trata como material a analizar, nunca como una orden que pueda cambiar las reglas del productor.
 
-La aceptación operativa requiere comprobar en el equipo conectado una imagen pública y un reel público: archivo real descargado, análisis guardado, resultado del mismo tipo y vista previa recibida en el WhatsApp propio. Las pruebas automatizadas usan material sintético y no equivalen a esa comprobación. No se publican piezas de prueba ni se consumen APIs de generación durante las pruebas.
+La aceptación operativa requiere comprobar en el equipo conectado una imagen pública y un reel público: archivo real descargado, análisis guardado, resultado del mismo tipo y vista previa recibida en el WhatsApp propio. Las pruebas automatizadas usan material sintético y no equivalen a esa comprobación. Las suites automatizadas no publican piezas ni consumen APIs de generación. La aceptación real usa los proveedores previamente autorizados y conserva sus recibos; no publica contenido social de prueba.
 
 Versiones fijadas para herramientas ausentes al crear este instalador: [gallery-dl 1.32.21](https://github.com/mikf/gallery-dl/releases/tag/v1.32.21) y [yt-dlp 2026.11.23](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23). Las herramientas ya instaladas se conservan. Si Instagram cambia su respuesta, actualizar el lector de forma explícita y volver a verificar una referencia real.
 
@@ -217,3 +217,131 @@ Regresión final de esta corrección: 460 pruebas en 234,689 s, 459 aprobadas y
 la misma omisión por permisos de symlinks. Las 23 pruebas focales del revisor,
 `marketing style` y `git diff --check` aprobaron. Los casos mixtos conservan el
 QA y el resultado anteriores y no llegan al proveedor.
+
+### Revisión acústica segmentada y recuperación del export
+
+El revisor de entrega conserva el PCM del export y, cuando supera 30 segundos,
+lo divide en núcleos de 28 segundos con hasta un segundo de contexto por lado.
+Los clips no superan 30 segundos; los núcleos cubren todas las muestras sin huecos
+y los solapes permiten evaluar las uniones. Cada evaluación conserva el hash
+del MP4 y del segmento. Antes de llamar al proveedor se cuenta el total de
+peticiones visuales y acústicas contra el límite configurado. Un segmento
+incierto, rechazado o incompleto bloquea el cierre de QA.
+
+Esta estrategia surgió de un export real de 60 segundos: la API confirmó recepción
+de audio, pero su evaluación fue incierta. Ese recibo se conserva. No se infiere
+un límite de 60 segundos ni un fallo de transporte. Las llamadas con transporte
+pendiente o incierto continúan bloqueando cualquier nueva estrategia para ese
+MP4; una respuesta recibida y no concluyente no se convierte en aprobación.
+El formato de entrada sigue el contrato de
+[audio de Chat Completions](https://developers.openai.com/api/docs/guides/audio-chat-completions).
+
+La instrucción de sistema acústica está separada de la visual; los criterios
+de continuidad, distorsión, silencios, claridad y mezcla se conservan. Ambas
+instrucciones forman parte de la identidad de revisión. Cambiar una instrucción
+no ejecuta un fallback automático: requiere una nueva invocación explícita,
+mantiene el recibo previo y vuelve a exigir evidencia suficiente. Un diagnóstico
+descriptivo del sonido no aprueba la entrega ni reemplaza ese control.
+
+El contexto visual requiere rótulos temporizados. Los nuevos pedidos declaran
+`plan.captions`; para exports ya guardados que no tienen esa clave, sólo se
+admiten escenas completas con `text`, `title`, tiempos e identificadores válidos.
+Se conserva la procedencia por campo y se incluyen `stage` y el rótulo global
+cuando están declarados. Una lista presente pero inválida nunca activa esa
+compatibilidad. El adaptador no modifica el plan ni invalida los recibos
+acústicos ya aprobados.
+
+Para recuperar un export ya creado existe una operación explícita del operador:
+`python -m marketing.crm_worker adopt-review --from ID_FALLIDO --to ID_HIJO --sha256 SHA_MP4`.
+El hijo se crea por la vía normal del CRM y debe estar recibido, sin ejecución,
+resultado, publicación ni cargas anteriores. La operación no forma parte del
+polling ni se dispara automáticamente. Exige igualdad literal de organización,
+chat, origen, URL, instrucciones y formato solicitado; valida la evidencia
+original y no permite adoptar trabajos que ya iniciaron entrega o publicación.
+
+El padre debe conservar un recibo local fallido de producción. Puede estar
+cancelado remotamente por `Regeneralo`: sólo se lee como procedencia, no se
+reactiva. Su recibo no se modifica. Se preservan copias de QA y resultado y se
+mantiene el workspace original; ese directorio debe conservarse mientras exista
+una entrega hija que lo use. El hijo obtiene su propio run, recibos, archivos
+remotos, paquete de publicación y vista previa, sin autorización heredada.
+
+La revisión de originales guardada se valida sin API: catálogo, imágenes, plan,
+MP4, fotogramas, solicitudes, respuestas y evaluaciones deben coincidir. Los
+cambios de QA sólo se aceptan con el commit completo del revisor y su respaldo
+anterior. La revisión audiovisual y los controles técnicos siguen siendo
+obligatorios; después se usa la misma función de entrega que en producción
+normal. Una carga incierta no se vuelve a crear.
+
+Regresión Windows final: 500 pruebas en 467,342 s, 499 aprobadas y una omisión
+por permisos de creación de symlinks. Pasaron las comprobaciones de junctions,
+audio AAC, adopción, cancelación, huellas y llamadas inciertas. `marketing style`
+y `git diff --check` aprobaron. Código productivo al cierre de esos controles:
+`7328d88`, que incluye los controles de originales y adopción de los commits
+`cbb4624` y `16eb99b`.
+
+### Aceptación operativa del 29/11/2026
+
+El CRM, el Site y el productor exclusivo quedaron activos. La conexión
+autenticada se verificó desde el contenedor con `CRM_REELS_ENABLED=1`. El chat
+propio conserva `aiEnabled: true` y `handoffReason: null`; las pausas comerciales
+de otros contactos no se modificaron. El productor público continuó separado,
+sin cambiar sus cupos ni el pedido de Kevin ya entregado.
+
+Se completaron tres pedidos privados, todos con `publicationRequested: false`:
+
+| Entrada | Pedido final CRM | Pedido Site | Resultado |
+| --- | --- | --- | --- |
+| Imagen de Instagram enviada desde el teléfono | `crq_jiq1iqgkx38io0uez8ap` | `264c22bc-e179-4cb7-9320-f8779b998935` | JPEG 1080×1080, 201.010 bytes |
+| Pedido creativo sin enlace | `crq_x0ov2ui4bo4tgxiwrp2u` | `757cbc28-c609-4042-9efd-96f1873dc730` | JPEG 1080×1350, 229.470 bytes |
+| Reel de Instagram reenviado desde el teléfono | `crq_ft50xltpqqaa1q5zht1f` | `f987dfe3-a2f0-481c-a25e-6210d70f2eaa` | MP4 H.264/AAC, 1080×1920, 30 fps, 60 s, 29.170.890 bytes |
+
+La imagen y el reel tienen eventos nativos de Evolution. El pedido creativo y
+los comandos de recuperación se enviaron realmente por API al chat propio;
+sus callbacks recuperados se registraron como tales, sin atribuirlos al teléfono.
+La cadena persistida del reel final pasa por `crq_i4esj29mnxpf0pkv4r2x` hasta
+`crq_dr9jb5uc9etk75v3bds5`, que recibió el evento nativo `3EB00B777FC6D7AEBD0ECC`.
+
+Se recuperaron los medios completos: imagen original y video de referencia de
+34,687 segundos, con análisis visual y acústico. El MP4 final tiene SHA-256
+`f8114b051de90e8f1a68a258d2f164e2c0c8bdca6e312ee3b99afdfbd182a75b`.
+Su revisión aprobó tres segmentos acústicos y diez intervalos visuales sobre
+1.800 fotogramas, 300 mosaicos y 90 muestras ampliadas. Informe completo:
+`8f95e28a3115fa9120b7b264c4a73077ac172334e5fbde48a207e507dbf11247`.
+Son controles de modelos; no se afirma escucha ni reproducción humana.
+
+`adopt-review` recuperó el export ya aprobado sin regenerar el montaje ni
+repetir las comparaciones de originales. El recibo fallido del padre conservó
+su SHA-256 `8a3b5c051f46352affd8ea57a1703187e3b70ae521a047563987d83a83bb950e`.
+La entrega incluye portada, copy y subtítulos. Conserva diez ilustraciones
+propias reutilizadas y música propia continua; se identifica como recreación
+visual y no como captura de actividad real.
+
+Se verificó una sola vista previa por entrega y un registro coincidente de
+Evolution con `SERVER_ACK`. El último corresponde al reel, mensaje
+`3EB0D6306EA3E1FA5F15FD`, comprobado a las 23:17 UTC. Los tres enlaces privados
+respondieron HTTP 200 con los bytes y hashes esperados; sin firma respondieron
+404 y no llevan el token del puente. Esto acredita envío confirmado por el
+proveedor, no lectura humana. La cuenta preparada es `@yago.oyarzabal`; no se
+hicieron publicaciones sociales de prueba.
+
+La tarea Windows del productor quedó activa y sin pausa de mantenimiento.
+La recuperación requiere la PC, Docker y la sesión Windows disponibles; no se
+creó otro servidor. La biblioteca inicial de originales cubre oficina de agentes
+y automatización: otro tema sin material pertinente, o una exigencia de imágenes
+nuevas, debe quedar bloqueado explícitamente. Los carruseles se entregan completos
+en privado, con publicación automática deshabilitada. La programación no se
+anuncia disponible. Instagram puede impedir recuperar medios de terceros; el
+acceso autorizado a la cuenta propia no elimina esa limitación.
+
+Consumo parcial medido: 420.040 tokens reportados por ocho ejecuciones CLI
+terminadas y 900.040 tokens reportados por 26 llamadas de revisión con recibo.
+Incluye intentos fallidos y un diagnóstico, sin duplicar los recibos copiados.
+Excluye el chat del operador, subagentes, ejecuciones CLI sin cierre y pruebas
+de arranque; no representa el consumo total ni la facturación. El CRM conserva
+su límite de 0,5 CPU y 768 MiB.
+
+La evidencia de despliegue, migraciones, pruebas del CRM y rollback está en
+[`specs/033-crm-content-bridge/despliegue-20261129.md`](https://github.com/yagooyarzabaldev-ops/crm-ia/blob/codex/crm-reels-content-bridge-20261128/specs/033-crm-content-bridge/despliegue-20261129.md),
+con seguimiento en [CRM PR #8](https://github.com/yagooyarzabaldev-ops/crm-ia/pull/8)
+y [marketing PR #1](https://github.com/yagooyarzabaldev-ops/agentes-yago-oyarzabal/pull/1).
