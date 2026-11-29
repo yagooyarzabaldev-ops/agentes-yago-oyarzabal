@@ -266,6 +266,28 @@ class PortalWorkerTests(unittest.TestCase):
         self.assertEqual(production_policy({'brief':'Mostrá los agentes de voz y el reconocimiento de voz con imágenes'},[])['mode'],'visual_text_music')
         self.assertEqual(production_policy({'brief':'Sin voz robótica, quiero narración natural'},[])['mode'],'needs_voice_material')
 
+    def test_explicitly_muted_source_audio_does_not_require_voice(self):
+        files = [{'path': 'material/peluqueria.mp4', 'role': 'source'}]
+        for verb in ('agregar', 'añadir', 'incluir'):
+            with self.subTest(verb=verb):
+                brief = f'Silenciar por completo el audio de las grabaciones de peluquería. No {verb} locución.'
+                policy = production_policy({'brief': brief}, files)
+                self.assertEqual(policy['voice_mode'], 'none')
+                self.assertEqual(policy['mode'], 'visual_text_music')
+                self.assertFalse(policy['voice_requested'])
+        for brief in ('Sin locución.', 'No agregar locución.', 'Silenciar el ambiente. Conservar la voz.',
+                      'No silenciar el audio de las grabaciones.', 'No quiero silenciar el audio original.'):
+            with self.subTest(brief=brief):
+                self.assertEqual(production_policy({'brief': brief}, files)['mode'], 'preserve_source_voice')
+        for brief in ('Silenciar el ambiente y agregar locución.',
+                      'Silenciar el audio de las grabaciones. Quiero narración natural.'):
+            with self.subTest(brief=brief):
+                policy = production_policy({'brief': brief}, files)
+                self.assertEqual(policy['voice_mode'], 'source')
+                self.assertTrue(policy['voice_requested'])
+        brief = 'Silenciar por completo el audio de las grabaciones. No agregar locución.'
+        self.assertEqual(production_policy({'brief': brief, 'voice_mode': 'narrator_lito'}, files)['mode'], 'local_narrator')
+
     def test_no_voice_rejects_dummy_voice_and_fictitious_ducking(self):
         root,qa,runner=self.valid_output()
         write_json(root/'brief.json',{'input_fingerprint':'fingerprint','files':[],'brief':'Solo imágenes y textos'})

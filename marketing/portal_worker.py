@@ -348,20 +348,27 @@ def production_policy(job, files=()):
     text = '\n'.join(str(job.get(key) or '') for key in ('title', 'brief', 'requestedScript', 'script')).lower()
     # Remove explicit negations of narration, not unrelated mentions elsewhere in the brief.
     voice_word = r'(?:voz(?:\s+en\s+off)?|narraci[oó]n|locuci[oó]n|voice[ -]?over|narration)'
-    voice_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito)|no\s+hace\s+falta)\s+(?:la\s+)?' + voice_word + r'\b', '', text)
+    voice_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito|agregar|a[nñ]adir|incluir)|no\s+hace\s+falta)\s+(?:la\s+)?' + voice_word + r'\b', '', text)
     # A topic such as "agentes de voz" or "reconocimiento de voz" is not a request for narration.
     voice_text = re.sub(r'\b(?:agentes?|bots?|asistentes?|modelos?|sistemas?|reconocimiento|comandos?)\s+(?:de|por)\s+voz\b', '', voice_text)
     voice_requested = bool(re.search(r'\b' + voice_word + r'\b|\bnarrad[oa]r\b|\blocut[oa]r\b|\bnarrad[oa]\b|\bque\s+hable\b', voice_text))
     extensions = {'.wav', '.mp3', '.m4a', '.flac', '.aac', '.ogg', '.mp4', '.mov', '.webm'}
     voice_material = any(isinstance(item, dict) and item.get('role') != 'music' and Path(str(item.get('path') or '')).suffix.lower() in extensions for item in files)
+    # A video attachment is not usable voice when its source audio is explicitly
+    # discarded. Silencing only ambient noise does not discard a person's voice.
+    source_audio_text = re.sub(r'\b(?:no|evitar)\s+(?:(?:quiero|necesito|deb[eo]s?)\s+)?silenciar\b[^.!?;\n]*', '', text)
+    source_audio_muted = bool(re.search(
+        r'\bsilenciar\s+(?:(?:por\s+completo|completamente)\s+)?(?:todo\s+)?(?:el\s+)?audio\s+'
+        r'(?:original\b|(?:de\s+(?:(?:las?|los?)\s+)?|del\s+)(?:grabaciones?|v[ií]deos?|clips?|fuentes?)\b)', source_audio_text))
+    usable_voice_material = voice_material and not source_audio_muted
     capture_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito)|no\s+hace\s+falta)\s+(?:una?\s+)?(?:captura|grabaci[oó]n|evidencia\s+real)\b', '', text)
     real_capture = bool(re.search(r'\bcaptura(?:s)?(?:\s+(?:real|de\s+pantalla))?\b|\bgrabaci[oó]n\s+(?:real|de\s+(?:pantalla|la\s+oficina|los\s+agentes))\b|\bevidencia\s+real\b|\bactividad\s+real\b|\btrabajando\s+de\s+verdad\b', capture_text))
     selection = job.get('voice_mode') or 'auto'
     if selection not in ('auto', 'narrator_lito'):
         raise ProductionIssue('voice_mode_invalid', 'La opción de voz del pedido no es válida.')
     narrator = selection == 'narrator_lito'
-    mode = 'local_narrator' if narrator else 'preserve_source_voice' if voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
-    return {'version': 3, 'mode': mode, 'voice_mode': 'narrator' if narrator else 'source' if voice_material or voice_requested else 'none',
+    mode = 'local_narrator' if narrator else 'preserve_source_voice' if usable_voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
+    return {'version': 3, 'mode': mode, 'voice_mode': 'narrator' if narrator else 'source' if usable_voice_material or voice_requested else 'none',
             'voice_requested': voice_requested, 'voice_material_present': voice_material,
             'real_capture_required': real_capture, 'default_visual_mode': 'real_capture' if real_capture else 'recreation',
             'recreation_label': 'Recreación visual'}
