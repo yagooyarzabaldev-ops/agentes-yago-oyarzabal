@@ -76,7 +76,7 @@ class ComposioCLI:
 def load_package(path):
     path = Path(path).resolve()
     package = json.loads(path.read_text(encoding='utf-8-sig'))
-    for key in ('video', 'cover', 'caption_file', 'video_stage_receipt', 'cover_stage_receipt', 'existing_receipt'):
+    for key in ('video', 'image', 'cover', 'caption_file', 'video_stage_receipt', 'image_stage_receipt', 'cover_stage_receipt', 'existing_receipt'):
         if package.get(key):
             package[key] = str((path.parent / package[key]).resolve())
     return package
@@ -129,6 +129,19 @@ class InstagramPublisher:
     def _request(self, snap, resource, method='GET', body=None):
         return self.cli.proxy(snap['account'], snap['api_version'], resource, method, body)
 
+    def _source_path(self):
+        return Path(self.package['video'])
+
+    def _validate_media(self):
+        verify_video(self.package['video'])
+
+    def _container_body(self, snap):
+        body = {'media_type': 'REELS', 'video_url': self._stage(snap, 'video'), 'cover_url': self._stage(snap, 'cover'),
+                'caption': snap['caption'], 'share_to_feed': snap['share_to_feed'], 'is_ai_generated': snap['is_ai_generated']}
+        if snap['audio_name']:
+            body['audio_name'] = snap['audio_name']
+        return body
+
     def _identity(self, snap):
         report_progress('Verificando la cuenta de Instagram por Composio')
         identity = self._request(snap, 'me?fields=user_id,username,account_type')
@@ -141,7 +154,7 @@ class InstagramPublisher:
     def check(self):
         snap = self.snapshot()
         report_progress('Revisando formato y huella del video para Instagram')
-        verify_video(self.package['video'])
+        self._validate_media()
         self._identity(snap)
         result = {**snap, 'state': 'checked', 'publication_performed': False}
         existing = self._existing(snap)
@@ -151,7 +164,7 @@ class InstagramPublisher:
 
     def _existing(self, snap):
         # Honor the delivered receipt even if a caller selects a new runtime directory.
-        paths = [Path(self.package['video']).parent / 'publicacion-instagram.json', self._registry_path(snap)]
+        paths = [self._source_path().parent / 'publicacion-instagram.json', self._registry_path(snap)]
         if self.package.get('existing_receipt'):
             paths.append(Path(self.package['existing_receipt']))
         for path in paths:
@@ -162,14 +175,16 @@ class InstagramPublisher:
                 # A known ID with pending metadata still needs a read-only verification.
                 continue
             if record.get('status', record.get('state')) in ('published', 'published_verified', 'verified', 'uploaded'):
-                old_hash = record.get('final_sha256', record.get('video_sha256', record.get('sha256')))
-                if old_hash and old_hash != snap['video_sha256']:
+                old_hash = record.get('final_sha256', record.get('image_sha256', record.get('video_sha256', record.get('sha256'))))
+                if old_hash and old_hash != snap.get('image_sha256', snap.get('video_sha256')):
                     raise AppError('La carpeta contiene un comprobante de otra versión. Conservá su historial y resolvé el paquete antes de publicar.')
                 return record
         return None
 
     @staticmethod
     def _registry_key(value):
+        if value.get('image_sha256'):
+            return digest({'image_sha256': value['image_sha256'], 'target': value['instagram_user_id']})
         return digest({'video_sha256': value['video_sha256'], 'target': value['instagram_user_id']})
 
     def _registry_path(self, value):
@@ -192,7 +207,8 @@ class InstagramPublisher:
         if not path.is_file():
             return {'fingerprint': snap['fingerprint'], 'state': 'prepared', 'created_at': now(),
                     'account': snap['account'], 'instagram_user_id': snap['instagram_user_id'],
-                    'username': snap['username'], 'video_sha256': snap['video_sha256'],
+                    'username': snap['username'],
+                    **({k: snap[k] for k in ('video_sha256', 'image_sha256') if k in snap}),
                     'publication_attempts': 0, 'container_attempts': 0}
         record = json.loads(path.read_text(encoding='utf-8-sig'))
         if record.get('owner_state_path', str(self.state_path)) != str(self.state_path):
@@ -208,7 +224,7 @@ class InstagramPublisher:
         return {k: record[k] for k in keys if k in record}
 
     def _stage(self, snap, kind):
-        label = 'video' if kind == 'video' else 'portada'
+        label = {'video': 'video', 'image': 'imagen', 'cover': 'portada'}[kind]
         if self.package.get(kind + '_stage_receipt'):
             report_progress(f'Revisando la carga preparada: {label}')
             receipt = json.loads(Path(self.package[kind + '_stage_receipt']).read_text(encoding='utf-8-sig'))
@@ -267,25 +283,21 @@ class InstagramPublisher:
         with self._lock(snap):
             existing = self._existing(snap)
             if existing:
-                return {'state': 'already_published', 'published_url': existing.get('published_url') or existing.get('url'), 'publication_performed': False}
+                return {'state': 'already_published', 'published_url': existing.get('published_url') or existing.get('url'),
+                        'media_id': existing.get('media_id'), 'publication_performed': False}
             record = self._record(snap)
             if record['state'] == 'published_verified':
                 return self.summary(record)
             if record['state'] in ('create_unknown', 'publish_unknown', 'failed'):
                 raise AppError('Hay un envío incierto o fallido. Reconciliá el estado remoto; no se reintenta ni se crea otro contenedor.')
             report_progress('Revisando el video definitivo antes de la publicación')
-            verify_video(self.package['video'])
+            self._validate_media()
             self._identity(snap)
             if record.get('media_id'):
                 self._verify(snap, record)
                 return self.summary(record)
             if not record.get('container_id'):
-                video_url, cover_url = self._stage(snap, 'video'), self._stage(snap, 'cover')
-                body = {'media_type': 'REELS', 'video_url': video_url, 'cover_url': cover_url,
-                        'caption': snap['caption'], 'share_to_feed': snap['share_to_feed'],
-                        'is_ai_generated': snap['is_ai_generated']}
-                if snap['audio_name']:
-                    body['audio_name'] = snap['audio_name']
+                body = self._container_body(snap)
                 record.update(state='create_unknown', container_attempts=record['container_attempts'] + 1)
                 self._save(record)
                 report_progress('Preparando el Reel con portada, música y etiqueta IA')
@@ -370,3 +382,4 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+

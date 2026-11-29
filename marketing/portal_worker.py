@@ -348,20 +348,27 @@ def production_policy(job, files=()):
     text = '\n'.join(str(job.get(key) or '') for key in ('title', 'brief', 'requestedScript', 'script')).lower()
     # Remove explicit negations of narration, not unrelated mentions elsewhere in the brief.
     voice_word = r'(?:voz(?:\s+en\s+off)?|narraci[oó]n|locuci[oó]n|voice[ -]?over|narration)'
-    voice_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito)|no\s+hace\s+falta)\s+(?:la\s+)?' + voice_word + r'\b', '', text)
+    voice_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito|agregar|a[nñ]adir|incluir)|no\s+hace\s+falta)\s+(?:la\s+)?' + voice_word + r'\b', '', text)
     # A topic such as "agentes de voz" or "reconocimiento de voz" is not a request for narration.
     voice_text = re.sub(r'\b(?:agentes?|bots?|asistentes?|modelos?|sistemas?|reconocimiento|comandos?)\s+(?:de|por)\s+voz\b', '', voice_text)
     voice_requested = bool(re.search(r'\b' + voice_word + r'\b|\bnarrad[oa]r\b|\blocut[oa]r\b|\bnarrad[oa]\b|\bque\s+hable\b', voice_text))
     extensions = {'.wav', '.mp3', '.m4a', '.flac', '.aac', '.ogg', '.mp4', '.mov', '.webm'}
     voice_material = any(isinstance(item, dict) and item.get('role') != 'music' and Path(str(item.get('path') or '')).suffix.lower() in extensions for item in files)
+    # A video attachment is not usable voice when its source audio is explicitly
+    # discarded. Silencing only ambient noise does not discard a person's voice.
+    source_audio_text = re.sub(r'\b(?:no|evitar)\s+(?:(?:quiero|necesito|deb[eo]s?)\s+)?silenciar\b[^.!?;\n]*', '', text)
+    source_audio_muted = bool(re.search(
+        r'\bsilenciar\s+(?:(?:por\s+completo|completamente)\s+)?(?:todo\s+)?(?:el\s+)?audio\s+'
+        r'(?:original\b|(?:de\s+(?:(?:las?|los?)\s+)?|del\s+)(?:grabaciones?|v[ií]deos?|clips?|fuentes?)\b)', source_audio_text))
+    usable_voice_material = voice_material and not source_audio_muted
     capture_text = re.sub(r'\b(?:sin|no\s+(?:quiero|necesito)|no\s+hace\s+falta)\s+(?:una?\s+)?(?:captura|grabaci[oó]n|evidencia\s+real)\b', '', text)
     real_capture = bool(re.search(r'\bcaptura(?:s)?(?:\s+(?:real|de\s+pantalla))?\b|\bgrabaci[oó]n\s+(?:real|de\s+(?:pantalla|la\s+oficina|los\s+agentes))\b|\bevidencia\s+real\b|\bactividad\s+real\b|\btrabajando\s+de\s+verdad\b', capture_text))
     selection = job.get('voice_mode') or 'auto'
     if selection not in ('auto', 'narrator_lito'):
         raise ProductionIssue('voice_mode_invalid', 'La opción de voz del pedido no es válida.')
     narrator = selection == 'narrator_lito'
-    mode = 'local_narrator' if narrator else 'preserve_source_voice' if voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
-    return {'version': 3, 'mode': mode, 'voice_mode': 'narrator' if narrator else 'source' if voice_material or voice_requested else 'none',
+    mode = 'local_narrator' if narrator else 'preserve_source_voice' if usable_voice_material else 'needs_voice_material' if voice_requested else 'visual_text_music'
+    return {'version': 3, 'mode': mode, 'voice_mode': 'narrator' if narrator else 'source' if usable_voice_material or voice_requested else 'none',
             'voice_requested': voice_requested, 'voice_material_present': voice_material,
             'real_capture_required': real_capture, 'default_visual_mode': 'real_capture' if real_capture else 'recreation',
             'recreation_label': 'Recreación visual'}
@@ -372,7 +379,8 @@ def brief_fingerprint(brief):
                                      ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def prepare_workspace(root, snapshot, workspace, run_id):
+def copy_production_sources(root, workspace):
+    """Copy the existing toolchain and contracts, without runtime or credentials."""
     root, workspace = Path(root).resolve(), Path(workspace)
     if workspace.exists():
         raise AppError('Ya existe un espacio de producción. No se reinicia una ejecución incierta.')
@@ -395,8 +403,15 @@ def prepare_workspace(root, snapshot, workspace, run_id):
                 target = safe_target(workspace, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
+
+
+def prepare_workspace(root, snapshot, workspace, run_id, *, namespace='portal'):
+    if namespace not in ('portal', 'crm-content'):
+        raise AppError('Canal de producción inválido.')
+    root, workspace = Path(root).resolve(), Path(workspace)
+    copy_production_sources(root, workspace)
     job_id = validate_id(snapshot['job']['id'])
-    material_root = safe_target(root, f'runtime/portal/{job_id}/material')
+    material_root = safe_target(root, f'runtime/{namespace}/{job_id}/material')
     files = []
     for value in snapshot.get('local_files', []):
         source = Path(value)
@@ -411,7 +426,7 @@ def prepare_workspace(root, snapshot, workspace, run_id):
                       'id': original.get('id', source.stem), 'name': original.get('name', source.name),
                       'role': 'music' if (snapshot.get('selected_music') or {}).get('asset_id') == source.stem else 'source'})
     reference_images = []
-    reference_root = safe_target(root, f'runtime/portal/{job_id}/references')
+    reference_root = safe_target(root, f'runtime/{namespace}/{job_id}/references')
     for item in snapshot.get('local_reference_images', []):
         if not isinstance(item, dict):
             raise AppError('Referencia local inválida.')
@@ -434,7 +449,7 @@ def prepare_workspace(root, snapshot, workspace, run_id):
         if not isinstance(selected, dict):
             raise AppError('Falta la música específica elegida para este pedido; no se reemplaza por la predeterminada.')
         music = Path(selected.get('path', '')).resolve()
-        allowed_root = safe_target(root, f'runtime/portal/{job_id}')
+        allowed_root = safe_target(root, f'runtime/{namespace}/{job_id}')
         if not music.is_relative_to(allowed_root) or not music.is_file() or file_digest(music) != selected.get('sha256'):
             raise AppError('La música elegida no pertenece a este pedido o cambió su huella.')
         safe_target(allowed_root, music.relative_to(allowed_root).as_posix())
@@ -487,14 +502,14 @@ def stop_child(process):
         process.wait(timeout=10)
 
 
-def run_codex(command, workspace, log_path, should_stop=lambda: False, timeout=TIMEOUT):
+def run_codex(command, workspace, log_path, should_stop=lambda: False, timeout=TIMEOUT, *, prompt=None):
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     with Path(log_path).open('w', encoding='utf-8') as log:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                    text=True, encoding='utf-8', cwd=workspace, env=clean_environment(),
                                    creationflags=flags, start_new_session=os.name != 'nt')
         try:
-            process.stdin.write('Producí el reel solicitado en brief.json siguiendo AGENTS.md. Entregá los archivos reales y el reporte final estructurado.\n')
+            process.stdin.write(prompt or 'Producí el reel solicitado en brief.json siguiendo AGENTS.md. Entregá los archivos reales y el reporte final estructurado.\n')
             process.stdin.close()
             deadline = time.monotonic() + timeout
             while process.poll() is None:
@@ -787,7 +802,7 @@ def validate_output(workspace, runner=subprocess.run):
 
 
 class Worker:
-    def __init__(self, portal=None, root=None, executor=run_codex, validator=validate_output, narrator=generate_local_narration):
+    def __init__(self, portal=None, root=None, executor=run_codex, validator=validate_output, narrator=generate_local_narration, reviewer=None):
         self.portal = portal or Portal(root=root)
         self.root = self.portal.config.root
         self.runtime = self.root / 'runtime' / 'portal'
@@ -795,6 +810,7 @@ class Worker:
         self.executor = executor
         self.validator = validator
         self.narrator = narrator
+        self.reviewer = reviewer
         self.run_id = uuid.uuid4().hex
         self.current_job = None
         self.production_run = None
@@ -950,8 +966,12 @@ class Worker:
         if result.get('status') == 'needs_narration':
             raise ProductionIssue('narrator_repeat_forbidden', 'El montaje volvió a solicitar voz. Se detuvo para evitar una generación repetida o un cambio de guion.')
         if result.get('status') == 'needs_material':
-            raise needs_material_issue(result.get('summary'), log_path)
-        if result.get('status') != 'ready':
+            issue = needs_material_issue(result.get('summary'), log_path)
+            if issue.code != 'review_pending':
+                raise issue
+            # Only a final render awaiting perceptual review reaches review_output.
+            # Keep its result pending; that gate must perform and validate the review.
+        elif result.get('status') != 'ready':
             raise ProductionIssue('result_invalid', 'El montaje con locutor terminó sin un resultado válido; no se habilitó la entrega.')
         self.guard_narration_files(workspace, receipt)
 
@@ -962,13 +982,268 @@ class Worker:
             raise ProductionIssue('request_changed', 'Los insumos del montaje cambiaron después de fijar la voz de locutor.')
         validate_narration_bundle(workspace, receipt['narration'])
 
+    def review_revision_path(self, job_id, run_id):
+        return safe_target(self.runtime, f'review-revisions/{validate_id(job_id)}/{validate_id(run_id)}.json')
+
+    def guard_review_revision(self, job_id, receipt, workspace, current, *, continued=False, sealing=False):
+        """An explicit local authorization binds feedback and both versions, never QA approval."""
+        path = self.review_revision_path(job_id, receipt['run_id'])
+        if not path.exists():
+            return None
+        marker = load_json(path)
+        archive = safe_target(self.runtime, f'review-revisions/{job_id}/{receipt["run_id"]}')
+        if (marker.get('version') != 1 or marker.get('job_id') != job_id
+                or marker.get('run_id') != receipt['run_id'] or not str(marker.get('reason') or '').strip()
+                or marker.get('state') not in (('prepared',) if sealing else ('sealed',))):
+            raise AppError('La revisión editorial no está autorizada y sellada para esta ejecución.')
+        preserved = marker.get('preserved') or {}
+        for name in ('receipt.json', 'pedido.json', 'brief.json', 'QA.json', 'plan.json', 'preview.json'):
+            source = safe_target(archive, name)
+            if not source.is_file() or file_digest(source) != preserved.get(name):
+                raise AppError('Cambió la evidencia original de la revisión editorial.')
+        original_receipt = load_json(archive / 'receipt.json')
+        mutable = {'review_completion', 'review_completion_error', 'review_completion_attempt_at'}
+        if ({k: v for k, v in receipt.items() if k not in mutable}
+                != {k: v for k, v in original_receipt.items() if k not in mutable}):
+            raise AppError('El recibo ya no corresponde al intento editorial autorizado.')
+        if (file_digest(safe_target(workspace, 'brief.json')) != preserved['brief.json']
+                or file_digest(safe_target(self.runtime, f'{job_id}/pedido.json')) != preserved['pedido.json']
+                or load_json(workspace / 'brief.json').get('input_fingerprint') != marker.get('input_fingerprint')):
+            raise AppError('Los insumos cambiaron después de autorizar la revisión editorial.')
+        feedback = marker.get('feedback') or {}
+        script = feedback.get('script')
+        if not isinstance(script, str) or hashlib.sha256(script.encode('utf-8')).hexdigest() != feedback.get('sha256'):
+            raise AppError('La observación editorial guardada no coincide con su huella.')
+        if continued:
+            completion = current.get('review_completion') or {}
+            if (completion.get('supersededPreviewSha256') != marker.get('original_video_sha256')
+                    or completion.get('sourceScript') != script
+                    or completion.get('sourceScriptRevision') != feedback.get('script_revision')):
+                raise AppError('La continuación remota no conserva la revisión editorial autorizada.')
+        elif (current.get('revision') != feedback.get('revision')
+                or current.get('script_revision') != feedback.get('script_revision')
+                or current.get('approved_script_revision') != feedback.get('approved_script_revision')
+                or str(current.get('script') or '') != script):
+            raise AppError('El pedido o la observación editorial cambiaron después de autorizar la revisión.')
+        preview = load_json(archive / 'preview.json')
+        original_qa = load_json(archive / 'QA.json')
+        if (preview.get('job_id') != job_id or preview.get('run_id') != receipt['run_id']
+                or preview.get('state') != 'staged' or preview.get('sha256_verified') is not True
+                or preview.get('sha256') != marker.get('original_video_sha256')
+                or original_qa.get('video_sha256') != marker.get('original_video_sha256')):
+            raise AppError('La revisión no identifica el borrador original verificado.')
+        if not sealing:
+            sealed = marker.get('sealed') or {}
+            for name in ('reel.mp4', 'plan.json', 'guion.txt'):
+                source = safe_target(workspace, 'output/' + name)
+                if not source.is_file() or file_digest(source) != sealed.get(name):
+                    raise AppError('El montaje cambió después de sellar la revisión editorial.')
+            # The perceptual reviewer must update active QA. Preserve the pre-review
+            # bytes separately; the normal validator still requires full final evidence.
+            if file_digest(safe_target(archive, 'sealed-QA.json')) != sealed.get('QA.json'):
+                raise AppError('Cambió el QA conservado al sellar la revisión editorial.')
+        return marker
+
+    def authorize_review_revision(self, job_id, reason):
+        reason = str(reason or '').strip()
+        if not reason or len(reason) > 2000:
+            raise AppError('Indicá el motivo concreto de la revisión editorial autorizada.')
+        receipt = load_json(self.receipt_path(job_id))
+        path = self.review_revision_path(job_id, receipt['run_id'])
+        archive = path.with_suffix('')
+        if path.exists() or archive.exists():
+            raise AppError('Ya existe una autorización editorial; no se reemplazó su evidencia.')
+        workspace, current = self.guard_existing_export(job_id, receipt, revision_stage='prepare')
+        video_sha = file_digest(workspace / 'output/reel.mp4')
+        preview_path = safe_target(self.runtime, f'{job_id}/preview-{receipt["run_id"]}.json')
+        preview = load_json(preview_path)
+        if (preview.get('job_id') != job_id or preview.get('run_id') != receipt['run_id']
+                or preview.get('state') != 'staged' or preview.get('sha256_verified') is not True
+                or preview.get('sha256') != video_sha):
+            raise AppError('Falta el recibo verificado del borrador original de esta ejecución.')
+        sources = {'receipt.json': self.receipt_path(job_id), 'pedido.json': self.runtime / job_id / 'pedido.json',
+                   'brief.json': workspace / 'brief.json', 'QA.json': workspace / 'output/QA.json',
+                   'plan.json': workspace / 'output/plan.json', 'preview.json': preview_path}
+        digests = {name: file_digest(source) for name, source in sources.items()}
+        script = str(current.get('script') or '')
+        marker = {'version': 1, 'state': 'prepared', 'job_id': job_id, 'run_id': receipt['run_id'],
+                  'reason': reason, 'created_at': now(), 'original_video_sha256': video_sha,
+                  'input_fingerprint': load_json(workspace / 'brief.json')['input_fingerprint'],
+                  'preserved': digests, 'feedback': {'script': script,
+                    'sha256': hashlib.sha256(script.encode('utf-8')).hexdigest(),
+                    'revision': current.get('revision'), 'script_revision': current.get('script_revision'),
+                    'approved_script_revision': current.get('approved_script_revision')}}
+        archive.mkdir(parents=True)
+        for name, source in sources.items():
+            shutil.copyfile(source, archive / name)
+            if file_digest(source) != digests[name] or file_digest(archive / name) != digests[name]:
+                raise AppError('La evidencia cambió mientras se preparaba la revisión editorial.')
+        latest = self.portal.get(job_id)['job']
+        identity_keys = ('id', 'run_id', 'state', 'review_pending', 'revision', 'script', 'script_revision',
+                         'approved_script_revision', 'title', 'brief', 'references', 'voice_mode', 'production_requirements')
+        if (file_digest(workspace / 'output/reel.mp4') != video_sha
+                or any(latest.get(key) != current.get(key) for key in identity_keys)):
+            raise AppError('El pedido cambió mientras se preparaba la revisión editorial.')
+        write_json(path, marker)
+        return {'id': job_id, 'state': 'revision_prepared', 'manifest': str(path), 'video_sha256': video_sha}
+
+    def seal_review_revision(self, job_id):
+        receipt = load_json(self.receipt_path(job_id))
+        workspace, _ = self.guard_existing_export(job_id, receipt, revision_stage='seal')
+        path = self.review_revision_path(job_id, receipt['run_id'])
+        marker = load_json(path)
+        sealed = {name: file_digest(safe_target(workspace, 'output/' + name))
+                  for name in ('reel.mp4', 'QA.json', 'plan.json', 'guion.txt')}
+        if sealed['reel.mp4'] == marker['original_video_sha256']:
+            raise AppError('El montaje no cambió; no se selló una revisión editorial inexistente.')
+        archive = path.with_suffix('')
+        shutil.copyfile(workspace / 'output/QA.json', archive / 'sealed-QA.json')
+        marker.update(state='sealed', sealed=sealed, sealed_at=now())
+        write_json(path, marker)
+        self.guard_existing_export(job_id, receipt)
+        return {'id': job_id, 'state': 'revision_sealed', 'manifest': str(path), 'video_sha256': sealed['reel.mp4']}
+
+    def guard_existing_export(self, job_id, receipt, allow_continued=False, *, revision_stage=None):
+        """Bind an existing export to its immutable request and production attempt."""
+        job_id = validate_id(job_id)
+        run_id = validate_id(str(receipt.get('run_id') or ''))
+        if (receipt.get('job_id') != job_id or receipt.get('state') != 'needs_attention'
+                or receipt.get('error_code') != 'review_pending' or receipt.get('remote_state_unknown')):
+            raise AppError('La vista previa requiere un fallo de revisión confirmado de este pedido.')
+        workspace = safe_target(self.runtime, f'workspaces/{job_id}')
+        if Path(receipt.get('workspace') or '').resolve() != workspace.resolve():
+            raise AppError('El recibo no identifica el espacio de producción de este pedido.')
+        snapshot_path = safe_target(self.runtime, f'{job_id}/pedido.json')
+        if receipt.get('snapshot_sha256') and file_digest(snapshot_path) != receipt['snapshot_sha256']:
+            raise AppError('La copia del pedido cambió después de preparar producción.')
+        snapshot = load_json(snapshot_path, max_bytes=2_000_000)
+        original = snapshot.get('job', {})
+        brief = load_json(safe_target(workspace, 'brief.json'))
+        qa = load_json(safe_target(workspace, 'output/QA.json'))
+        video = safe_target(workspace, 'output/reel.mp4')
+        fingerprint = brief.get('input_fingerprint')
+        if (original.get('id') != job_id or original.get('run_id') != run_id
+                or brief.get('id') != job_id or brief.get('run_id') != run_id
+                or not fingerprint or brief_fingerprint(brief) != fingerprint
+                or qa.get('input_fingerprint') != fingerprint
+                or (receipt.get('input_fingerprint') and receipt['input_fingerprint'] != fingerprint)
+                or not video.is_file() or qa.get('video_sha256') != file_digest(video)):
+            raise AppError('El borrador, QA y los insumos no corresponden a la misma ejecución.')
+        current = self.portal.get(job_id)['job']
+        completion = current.get('review_completion') or {}
+        continued = (allow_continued and current.get('id') == job_id and current.get('run_id') == run_id
+                     and current.get('state') in ('script_approved', 'delivered')
+                     and completion.get('runId') == run_id and completion.get('videoSha256') == file_digest(video))
+        revision = self.guard_review_revision(job_id, receipt, workspace, current,
+                                              continued=continued, sealing=revision_stage == 'seal')
+        if revision_stage == 'seal' and revision is None:
+            raise AppError('Prepará la autorización editorial antes de cambiar el montaje.')
+        if not continued:
+            Portal.pending_preview_job(current, job_id, run_id)
+            if (revision is None and revision_stage != 'prepare'
+                    and (current.get('script_revision') != original.get('script_revision')
+                         or current.get('script') != original.get('script'))):
+                raise AppError('El guion cambió desde el montaje; se requiere revisar la versión nueva.')
+        for key in ('title', 'brief', 'references', 'voice_mode', 'production_requirements'):
+            if current.get(key) != original.get(key):
+                raise AppError('El pedido cambió desde el montaje; no se adjuntó un borrador desactualizado.')
+        # Older receipts lack input_fingerprint. Their snapshot still pins the run
+        # and original request; the QA hash and recomputed brief bind the export.
+        for key in ('title', 'brief', 'references'):
+            if brief.get(key) != original.get(key):
+                raise AppError('El brief no coincide con la copia original del pedido.')
+        if (brief.get('voice_mode') != (original.get('voice_mode') or 'auto')
+                or brief.get('production_requirements') != requirements(original)
+                or brief.get('requestedScript') != str(original.get('script') or '')):
+            raise AppError('Las indicaciones de producción no coinciden con la copia del pedido.')
+        return workspace, current
+
+    def attach_pending_preview(self, job_id, receipt):
+        """Reuse the existing export; never repair QA, render, or release delivery."""
+        workspace, _ = self.guard_existing_export(job_id, receipt)
+        return self.portal.preview(job_id, workspace / 'output/reel.mp4', receipt['run_id'])
+
+    def review_output(self, workspace):
+        """Only a missing perceptual review can invoke the opted-in review engine."""
+        try:
+            return self.validator(workspace)
+        except ProductionIssue as error:
+            if error.code != 'review_pending':
+                raise
+            pending = error
+        config = Config(root=self.root)
+        settings = config.runtime / 'portal-review.private.json'
+        if not settings.is_file() or load_json(settings).get('enabled') is not True:
+            raise pending
+        if self.reviewer is None:
+            from .perceptual_review import review_workspace
+            reviewer = review_workspace
+        else:
+            reviewer = self.reviewer
+        self.transition('busy', 'checking', 'Revisando imagen y audio del reel antes de la entrega.')
+        try:
+            with activity(self.root, '11-control-calidad', 'Revisión perceptual del export del portal',
+                          job_id=self.current_job, source='local_command'):
+                reviewer(workspace, config=config)
+        except AppError as error:
+            raise ProductionIssue('review_pending', str(error), evidence=(getattr(error, 'code', 'review_failed'),)) from None
+        return self.validator(workspace)
+
+    def finish_review(self, job_id):
+        """Finish a stopped review and deliver the same export; no render or claim."""
+        job_id = validate_id(job_id)
+        receipt_path = self.receipt_path(job_id)
+        receipt = load_json(receipt_path)
+        if receipt.get('state') == 'delivered':
+            current = self.portal.get(job_id)['job']
+            if (current.get('state') == 'delivered' and current.get('run_id') == receipt.get('run_id')
+                    and current.get('reel_id') == receipt.get('delivery', {}).get('asset_id')):
+                return {'id': job_id, 'state': 'delivered', 'reconciled': True}
+            raise AppError('El recibo de entrega no coincide con el portal; no se repitió.')
+        workspace, _ = self.guard_existing_export(job_id, receipt, allow_continued=True)
+        archive = self.runtime / 'review-completions' / job_id / (receipt['run_id'] + '.original-receipt.json')
+        if not archive.exists():
+            write_json(archive, receipt)
+        self.current_job, self.production_run = job_id, receipt['run_id']
+        original_sha = file_digest(workspace / 'output/reel.mp4')
+        try:
+            self.transition('busy', 'checking')
+            paths, verification = self.review_output(workspace)
+            self.guard_existing_export(job_id, receipt, allow_continued=True)
+            if verification.get('video_sha256') != original_sha or file_digest(paths['reel.mp4']) != original_sha:
+                raise AppError('El export cambió durante la revisión. No se continuó la entrega.')
+            if load_json(workspace / 'brief.json').get('voice_mode') == 'narrator_lito':
+                self.guard_narration_files(workspace, receipt)
+            revision_path = self.review_revision_path(job_id, receipt['run_id'])
+            revision_args = ({'superseded_preview_sha': load_json(revision_path)['original_video_sha256']}
+                             if revision_path.exists() else {})
+            current = self.portal.continue_review(job_id, receipt['run_id'], paths['guion.txt'],
+                original_sha, verification['delivery_review']['review_sha256'], **revision_args)
+            receipt.update(review_completion={'state': 'continued', 'script_revision': current['script_revision'],
+                'video_sha256': original_sha, 'review_sha256': verification['delivery_review']['review_sha256']})
+            write_json(receipt_path, receipt)
+            self.transition('busy', 'uploading')
+            delivery = self.portal.reel(job_id, paths['reel.mp4'], current['script_revision'], verification=verification)
+            if delivery.get('state') != 'delivered':
+                raise AppError('El portal no confirmó la entrega del paquete revisado.')
+            receipt.update(state='delivered', delivery=delivery, video_sha256=original_sha, finished_at=now())
+            write_json(receipt_path, receipt)
+            return {'id': job_id, 'state': 'delivered', 'video_sha256': original_sha}
+        except Exception as error:
+            receipt.update(review_completion_error=type(error).__name__, review_completion_attempt_at=now())
+            write_json(receipt_path, receipt)
+            raise
+        finally:
+            self.current_job, self.production_run = None, None
+            self.transition('idle')
+
     def process_one(self, candidate):
         if self.environment_blocked():
             self.show_blocked()
             return {'state': 'blocked', 'code': self.blocker.get('code')}
         job_id = validate_id(candidate['id'])
         receipt_path = self.receipt_path(job_id)
-        if candidate.get('state') != 'received' or receipt_path.exists():
+        if candidate.get('state') != 'received' or not self.can_claim(candidate):
             return {'id': job_id, 'state': 'skipped'}
         executable = find_codex()
         if not executable:
@@ -1010,7 +1285,8 @@ class Worker:
             narrator_mode = snapshot['job'].get('voice_mode') == 'narrator_lito'
             if narrator_mode:
                 receipt['planning_fingerprint'] = brief['input_fingerprint']
-            receipt.update(state='running', workspace=str(workspace), started_at=now())
+            receipt.update(state='running', workspace=str(workspace), started_at=now(),
+                           input_fingerprint=initial_fingerprint, snapshot_sha256=file_digest(pulled['snapshot']))
             write_json(receipt_path, receipt)
             self.transition('busy', 'generating')
             log_path = self.runtime / 'receipts' / (job_id + '.codex.log')
@@ -1027,7 +1303,7 @@ class Worker:
                     raise ProductionIssue('request_changed', 'Las indicaciones o las fuentes cambiaron durante el montaje. La entrega quedó detenida.')
             self.transition('busy', 'checking')
             with activity(self.root, '11-control-calidad', 'Verificación técnica de reel del portal', job_id=job_id, source='local_command'):
-                paths, verification = self.validator(workspace)
+                paths, verification = self.review_output(workspace)
             receipt.update(state='verified', video_sha256=verification['video_sha256'], verified_at=now())
             write_json(receipt_path, receipt)
             # Detect changes to inputs / ownership before any upload or delivery.
@@ -1064,6 +1340,7 @@ class Worker:
             if isinstance(error, ProductionIssue) and error.environment_blocked:
                 self.block_environment(error)
             # Reconcile a lost delivery response before marking an error, never repeat the upload.
+            error_confirmed = False
             try:
                 current = self.portal.get(job_id)['job']
                 if current.get('state') == 'delivered':
@@ -1071,9 +1348,21 @@ class Worker:
                     write_json(receipt_path, receipt)
                     return {'id': job_id, 'state': 'delivered', 'reconciled': True}
                 if current.get('run_id') == production_run and current.get('state') in ('producing', 'script_approved'):
-                    self.portal.call(f'/jobs/{job_id}/production-error', {'revision': current['revision'], 'runId': production_run, 'feedback': feedback[:1500]})
+                    current = self.portal.call(f'/jobs/{job_id}/production-error', {'revision': current['revision'], 'runId': production_run,
+                                               'feedback': feedback[:1500], 'errorCode': code})['job']
+                error_confirmed = (current.get('run_id') == production_run and current.get('state') == 'needs_attention'
+                                   and current.get('review_pending') is True)
             except Exception:
                 receipt['remote_state_unknown'] = True
+                write_json(receipt_path, receipt)
+            if code == 'review_pending' and error_confirmed:
+                try:
+                    preview = self.attach_pending_preview(job_id, receipt)
+                    receipt.update(preview=preview, preview_status='attached')
+                except Exception as preview_error:
+                    # Keep the original diagnostic and artifacts. Preview failure
+                    # neither retries production nor weakens the final review gate.
+                    receipt.update(preview_status='unavailable', preview_error_type=type(preview_error).__name__)
                 write_json(receipt_path, receipt)
             return {'id': job_id, 'state': receipt['state']}
         finally:
@@ -1084,6 +1373,61 @@ class Worker:
             else:
                 self.transition('idle')
 
+    def can_claim(self, candidate):
+        path = self.receipt_path(candidate['id'])
+        if not path.exists():
+            return True
+        receipt = load_json(path)
+        return (receipt.get('state') == 'correction_ready'
+                and receipt.get('job_id') == candidate['id']
+                and receipt.get('ready_revision') == candidate.get('revision')
+                and candidate.get('run_id') is None)
+
+    def accept_music_correction(self, candidate):
+        """Consume an explicit customer correction only after a proven pre-execution failure."""
+        job_id = validate_id(candidate['id'])
+        path = self.receipt_path(job_id)
+        if not path.exists():
+            return {'id': job_id, 'state': 'skipped'}
+        receipt = load_json(path)
+        if receipt.get('state') != 'needs_attention':
+            return {'id': job_id, 'state': 'skipped'}
+        run_id = validate_id(str(receipt.get('run_id') or ''))
+        detail = self.portal.get(job_id)
+        job = detail['job']
+        if job.get('state') != 'correction_pending' or job.get('run_id') != run_id or job.get('revision') != candidate.get('revision'):
+            return {'id': job_id, 'state': 'skipped'}
+        prefix = 'El pedido requiere otra música: falta el audio adjunto'
+        unsafe = (receipt.get('job_id') != job_id or not receipt.get('message', '').startswith(prefix)
+                  or any(receipt.get(key) for key in ('started_at', 'workspace', 'video_sha256', 'verified_at', 'script_revision', 'delivery', 'reconciled', 'remote_state_unknown'))
+                  or safe_target(self.runtime, f'workspaces/{job_id}').exists()
+                  or safe_target(self.runtime, f'receipts/{job_id}.codex.log').exists()
+                  or any(f.get('kind') == 'reel' and f.get('state') != 'aborted' for f in detail.get('files', [])))
+        if unsafe:
+            receipt.update(state='correction_rejected', correction_at=now())
+            write_json(path, receipt)
+            self.portal.call(f'/jobs/{job_id}/production-error', {'revision': job['revision'], 'runId': run_id,
+                'feedback': 'La música quedó guardada. Producción debe revisar el intento anterior antes de reanudarlo.'})
+            return {'id': job_id, 'state': 'needs_attention'}
+        archive = safe_target(self.runtime, f'attempts/{job_id}/{run_id}/receipt.json')
+        if archive.exists():
+            return {'id': job_id, 'state': 'skipped'}
+        write_json(archive, receipt)
+        receipt.update(state='correction_retry_pending', correction_revision=job['revision'], correction_at=now())
+        write_json(path, receipt)
+        try:
+            result = self.portal.call(f'/jobs/{job_id}/retry', {'revision': job['revision'], 'runId': run_id,
+                'reason': 'Música completada por el cliente; fallo anterior comprobado antes de ejecutar producción.'})['job']
+            if result.get('id') != job_id or result.get('state') != 'received' or result.get('run_id') is not None or result.get('revision') != job['revision'] + 1:
+                raise AppError('La respuesta de reanudación no coincide con la corrección.')
+        except Exception:
+            receipt.update(state='correction_retry_unknown', updated_at=now())
+            write_json(path, receipt)
+            return {'id': job_id, 'state': 'correction_retry_unknown'}
+        receipt.update(state='correction_ready', ready_revision=result['revision'], updated_at=now())
+        write_json(path, receipt)
+        return {'id': job_id, 'state': 'received'}
+
     def once(self):
         if self.environment_blocked():
             self.show_blocked()
@@ -1091,7 +1435,11 @@ class Worker:
         for candidate in reversed(self.portal.list()):
             if self.requested_stop():
                 return None
-            if candidate.get('state') == 'received' and not self.receipt_path(candidate['id']).exists():
+            if candidate.get('state') == 'correction_pending':
+                result = self.accept_music_correction(candidate)
+                if result['state'] != 'skipped':
+                    return result
+            if candidate.get('state') == 'received' and self.can_claim(candidate):
                 return self.process_one(candidate)
         return None
 
@@ -1183,6 +1531,43 @@ def resume(root, job_id, portal=None):
         return _resume_locked(root, job_id, portal)
 
 
+def _review_revision_operation(root, job_id, *, reason=None, portal=None, seal=False):
+    root = Path(root).resolve()
+    if read_status(root).get('running'):
+        raise AppError('Detené el ejecutor antes de preparar o sellar una revisión editorial.')
+    with Store(root / 'runtime').lock('portal-worker'):
+        if read_status(root).get('running'):
+            raise AppError('El ejecutor se inició antes de tomar la revisión editorial.')
+        worker = Worker(portal=portal, root=root)
+        return worker.seal_review_revision(job_id) if seal else worker.authorize_review_revision(job_id, reason)
+
+
+def authorize_review_revision(root, job_id, reason, portal=None):
+    """Record an explicitly authorized edit locally, before replacing its output."""
+    return _review_revision_operation(root, job_id, reason=reason, portal=portal)
+
+
+def seal_review_revision(root, job_id, portal=None):
+    """Freeze replacement bytes for the real review; never mark a review performed."""
+    return _review_revision_operation(root, job_id, portal=portal, seal=True)
+
+
+def finish_review(root, job_id, portal=None, reviewer=None):
+    root = Path(root).resolve()
+    if read_status(root).get('running'):
+        raise AppError('Detené el ejecutor antes de finalizar la revisión del pedido existente.')
+    with Store(root / 'runtime').lock('portal-worker'):
+        if read_status(root).get('running'):
+            raise AppError('El ejecutor se inició antes de tomar el cierre de revisión.')
+        worker = Worker(portal=portal, root=root, reviewer=reviewer)
+        worker.start_heartbeat()
+        try:
+            return worker.finish_review(job_id)
+        finally:
+            worker.stop_heartbeat()
+            worker.transition('stopped')
+
+
 def _resume_locked(root, job_id, portal):
     root = Path(root).resolve()
     runtime = root / 'runtime/portal'
@@ -1261,18 +1646,24 @@ def check(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('check', 'start', 'stop', 'status', 'run', 'once', 'resume'))
+    parser.add_argument('command', choices=('check', 'start', 'stop', 'status', 'run', 'once', 'resume', 'finish-review',
+                                          'prepare-review-revision', 'seal-review-revision'))
     parser.add_argument('job', nargs='?')
+    parser.add_argument('--reason')
     args = parser.parse_args()
     root = Config().root
     try:
         if args.command in ('run', 'once'):
             Worker(root=root).run(once=args.command == 'once')
             return 0
-        if args.command == 'resume':
+        if args.command in ('resume', 'finish-review', 'prepare-review-revision', 'seal-review-revision'):
             if not args.job:
                 raise AppError('Indicá el pedido que se quiere reanudar.')
-            result = resume(root, args.job)
+            if args.command == 'prepare-review-revision':
+                result = authorize_review_revision(root, args.job, args.reason)
+            else:
+                result = {'resume': resume, 'finish-review': finish_review,
+                          'seal-review-revision': seal_review_revision}[args.command](root, args.job)
         else:
             result = {'check': check, 'start': start, 'stop': stop, 'status': read_status}[args.command](root)
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1284,3 +1675,4 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
+

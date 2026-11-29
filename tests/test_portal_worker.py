@@ -66,6 +66,57 @@ class PortalWorkerTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, json.dumps(metadata) if command[0] == 'ffprobe' else '', '')
         return root, qa, runner
 
+    def music_correction_fixture(self, lost=False):
+        state = {'id': 'musicjob', 'state': 'correction_pending', 'run_id': 'previousrun', 'revision': 8}
+        calls = []
+        def call(route, data):
+            calls.append(route)
+            if route.endswith('/retry'):
+                state.update(state='received', run_id=None, revision=9)
+                if lost:
+                    raise TimeoutError('lost response')
+            return {'job': dict(state)}
+        portal = types.SimpleNamespace(config=types.SimpleNamespace(root=self.root),
+            get=lambda job: {'job': dict(state), 'files': []}, call=call, list=lambda: [dict(state)])
+        worker = Worker(portal=portal)
+        write_json(worker.receipt_path('musicjob'), {'job_id': 'musicjob', 'run_id': 'previousrun',
+            'state': 'needs_attention', 'message': 'El pedido requiere otra música: falta el audio adjunto o un enlace.'})
+        return worker, state, calls
+
+    def test_explicit_music_correction_preserves_attempt_and_allows_one_new_claim(self):
+        worker, state, calls = self.music_correction_fixture()
+        result = worker.once()
+        self.assertEqual(result['state'], 'received')
+        self.assertTrue(worker.can_claim(state))
+        self.assertFalse(worker.can_claim({**state, 'revision': 10}))
+        self.assertFalse(worker.can_claim({**state, 'run_id': 'different'}))
+        archive = self.root / 'runtime/portal/attempts/musicjob/previousrun/receipt.json'
+        self.assertEqual(json.loads(archive.read_text())['state'], 'needs_attention')
+        worker.accept_music_correction(state)
+        self.assertEqual(calls, ['/jobs/musicjob/retry'])
+        write_json(worker.receipt_path('musicjob'), {'state': 'claim_pending'})
+        self.assertFalse(worker.can_claim(state))
+
+    def test_lost_music_retry_response_never_claims_or_repeats(self):
+        worker, state, calls = self.music_correction_fixture(lost=True)
+        self.assertEqual(worker.once()['state'], 'correction_retry_unknown')
+        self.assertFalse(worker.can_claim(state))
+        self.assertIsNone(worker.once())
+        self.assertEqual(calls, ['/jobs/musicjob/retry'])
+
+    def test_music_correction_refuses_execution_evidence_and_wrong_attempt(self):
+        for field in ('started_at', 'workspace', 'video_sha256', 'delivery', 'remote_state_unknown'):
+            with self.subTest(field=field):
+                worker, state, calls = self.music_correction_fixture()
+                path = worker.receipt_path('musicjob')
+                receipt = json.loads(path.read_text());receipt[field] = 'evidence'
+                write_json(path, receipt)
+                self.assertEqual(worker.once()['state'], 'needs_attention')
+                self.assertNotIn('/jobs/musicjob/retry', calls)
+        worker, state, calls = self.music_correction_fixture()
+        self.assertEqual(worker.accept_music_correction({**state,'revision':7})['state'], 'skipped')
+        self.assertEqual(calls, [])
+
     def test_paths_reject_escape_and_symlink(self):
         for name in ('../outside', '/absolute', 'C:/secret', 'nested\\file', ''):
             with self.subTest(name=name), self.assertRaises(AppError):
@@ -214,6 +265,28 @@ class PortalWorkerTests(unittest.TestCase):
             self.assertEqual(production_policy({'brief':brief},[])['mode'],'visual_text_music')
         self.assertEqual(production_policy({'brief':'Mostrá los agentes de voz y el reconocimiento de voz con imágenes'},[])['mode'],'visual_text_music')
         self.assertEqual(production_policy({'brief':'Sin voz robótica, quiero narración natural'},[])['mode'],'needs_voice_material')
+
+    def test_explicitly_muted_source_audio_does_not_require_voice(self):
+        files = [{'path': 'material/peluqueria.mp4', 'role': 'source'}]
+        for verb in ('agregar', 'añadir', 'incluir'):
+            with self.subTest(verb=verb):
+                brief = f'Silenciar por completo el audio de las grabaciones de peluquería. No {verb} locución.'
+                policy = production_policy({'brief': brief}, files)
+                self.assertEqual(policy['voice_mode'], 'none')
+                self.assertEqual(policy['mode'], 'visual_text_music')
+                self.assertFalse(policy['voice_requested'])
+        for brief in ('Sin locución.', 'No agregar locución.', 'Silenciar el ambiente. Conservar la voz.',
+                      'No silenciar el audio de las grabaciones.', 'No quiero silenciar el audio original.'):
+            with self.subTest(brief=brief):
+                self.assertEqual(production_policy({'brief': brief}, files)['mode'], 'preserve_source_voice')
+        for brief in ('Silenciar el ambiente y agregar locución.',
+                      'Silenciar el audio de las grabaciones. Quiero narración natural.'):
+            with self.subTest(brief=brief):
+                policy = production_policy({'brief': brief}, files)
+                self.assertEqual(policy['voice_mode'], 'source')
+                self.assertTrue(policy['voice_requested'])
+        brief = 'Silenciar por completo el audio de las grabaciones. No agregar locución.'
+        self.assertEqual(production_policy({'brief': brief, 'voice_mode': 'narrator_lito'}, files)['mode'], 'local_narrator')
 
     def test_no_voice_rejects_dummy_voice_and_fictitious_ducking(self):
         root,qa,runner=self.valid_output()
@@ -542,6 +615,50 @@ class PortalWorkerTests(unittest.TestCase):
                 self.assertEqual(receipt['error_code'], 'request_changed')
         self.root = original_root
 
+    def test_narrator_pending_preview_uses_post_narration_fingerprint(self):
+        worker, state, events = self.narrator_worker_fixture()
+        original_call, original_pull = worker.portal.call, worker.portal.pull
+
+        def call(route, body):
+            result = original_call(route, body)
+            if route.endswith('/production-error'):
+                state['review_pending'] = True
+                return {'job': dict(state)}
+            return result
+
+        def pull(job_id):
+            original = original_pull(job_id)
+            snapshot = worker.runtime / job_id / 'pedido.json'
+            write_json(snapshot, json.loads(Path(original['snapshot']).read_text(encoding='utf-8')))
+            return {'snapshot': str(snapshot)}
+
+        def validate(workspace):
+            events.append('validate')
+            brief = json.loads((workspace / 'brief.json').read_text(encoding='utf-8'))
+            write_json(workspace / 'output/QA.json', {'status': 'pending',
+                'input_fingerprint': brief['input_fingerprint'],
+                'video_sha256': file_digest(workspace / 'output/reel.mp4')})
+            raise ProductionIssue('review_pending', 'Revisión completa pendiente')
+
+        def preview(job_id, path, run_id):
+            events.append('preview')
+            receipt = json.loads(worker.receipt_path(job_id).read_text(encoding='utf-8'))
+            brief = json.loads((path.parent.parent / 'brief.json').read_text(encoding='utf-8'))
+            self.assertNotEqual(receipt['planning_fingerprint'], receipt['input_fingerprint'])
+            self.assertEqual(receipt['input_fingerprint'], brief_fingerprint(brief))
+            self.assertEqual(brief['narration_stage'], 'render')
+            self.assertEqual(run_id, state['run_id'])
+            return {'state': 'needs_attention', 'review_pending': True}
+
+        worker.portal.call, worker.portal.pull, worker.portal.preview = call, pull, preview
+        worker.validator = validate
+        self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+        self.assertEqual(events, ['planning', 'narrate', 'render', 'validate', 'error', 'preview'])
+        receipt = json.loads(worker.receipt_path('job123').read_text(encoding='utf-8'))
+        self.assertEqual(receipt['preview_status'], 'attached')
+        self.assertEqual(receipt['error_code'], 'review_pending')
+        self.assertNotIn('delivery', receipt)
+
     def test_narrator_render_cannot_change_script_or_forge_brief_fingerprint(self):
         original_root = self.root
         for change in ('script', 'fingerprint'):
@@ -858,7 +975,7 @@ class PortalWorkerTests(unittest.TestCase):
             raise AppError('No se pudo generar el archivo.')
         worker = Worker(portal=portal,executor=blocked_executor,validator=lambda ws:self.fail('No validation after execution failure'))
         with patch('marketing.portal_worker.find_codex',return_value='codex.exe'), \
-             patch('marketing.portal_worker.prepare_workspace'), \
+             patch('marketing.portal_worker.prepare_workspace', return_value={'input_fingerprint': brief_fingerprint({'id': 'job123'})}), \
              patch('marketing.portal_worker.activity',return_value=__import__('contextlib').nullcontext()):
             result = worker.process_one(dict(state))
             blocked = worker.process_one({'id':'newjob','state':'received','revision':0})

@@ -1,0 +1,244 @@
+{
+  "version": 1,
+  "scope": "Explicit owned-resource allowlist for CRM; no client queue or automatic media discovery.",
+  "collections": [
+    {
+      "id": "office-agents-20261123",
+      "owner": "Infinite Process / Yago Oyarzabal",
+      "authorization": "owned_resources_reuse",
+      "authorization_basis": "Misión CRM autoriza compartir herramientas y recursos propios; reutilización ilustrativa, sin publicación automática.",
+      "source_root": "entregas/portal-agentes-15s-20261123",
+      "generator": "image_gen.imagegen",
+      "prompts_sha256": "be8af400746849741878e54cab291bfd01a2bc67f3877a57ded530949ee798a0",
+      "provenance_sha256": "a12e5f0dc2fb3c7d802f75c78f7228cd4199d3f41509569a8c33d3237e1dc7a8",
+      "visual_review": {
+        "status": "performed",
+        "reviewed_on": "2026-11-29",
+        "method": "assistant_visual_inspection_of_ten_original_png",
+        "summary": "Diez composiciones distintas revisadas directamente: entrada de idea, coordinación, guion, storyboard, dirección de imagen, lente/capas, montaje, formato reel, calidad y entrega. Identidad wireframe coherente y paleta grafito/lima/violeta/ámbar. No son capturas de ejecución ni imágenes generadas para el pedido actual.",
+        "original_generation_hashes_verified": true
+      },
+      "exclude_phrases": [
+        "sin robots",
+        "no uses robots",
+        "no usar robots",
+        "no quiero robots",
+        "no reutilices",
+        "no reutilizar",
+        "imagenes nuevas",
+        "recien generadas",
+        "generadas desde cero"
+      ],
+      "assets": [
+        {
+          "image_id": "office-agents-20261123-01",
+          "path": "assets/01.png",
+          "sha256": "ab0cf7ba6cfa044e69582f8a42e4bb93be626c1682d98a39e33ebfbc91fbc363",
+          "dimensions": [
+            940,
+            1672
+          ],
+          "prompt_sha256": "1182565141e7594fbb0c0ab89157fc35716e1fd14f1ff805762bf55bacab21b9",
+          "visual_description": "Una tarjeta con una idea conecta a un equipo de cinco agentes. Manos mecánicas en primer plano, nodos lima y mesa circular sobre fondo grafito.",
+          "purpose": "Abrir con el pedido que pone en marcha la coordinación; ilustrar la entrada de una idea, sin afirmar actividad real."
+        },
+        {
+          "image_id": "office-agents-20261123-02",
+          "path": "assets/02.png",
+          "sha256": "28eb50e86eb8af59590e26144a3cd332b8694936a7685ded0f5d2530396fba15",
+          "dimensions": [
+            1051,
+            1497
+          ],
+          "prompt_sha256": "0406e09df39ec1c8967512ed9a9230295d161e382bb2879bcb1d87f885c256f2",
+          "visual_description": "Agentes wireframe pasan una tarjeta entre estaciones de documentos, imagen, montaje y control conectadas al mismo centro luminoso.",
+          "purpose": "Explicar que los especialistas comparten un objetivo y transfieren trabajo; conectar el pedido con las etapas del relato."
+        },
+        {
+          "image_id": "office-agents-20261123-03",
+          "path": "assets/03.png",
+          "sha256": "6fc12e75717151713a7a646086cc16cf1559da4506d1c4716892196989280247",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "2dd660c111a0db580448bb636dd8d5ed81086d8358da4c2c5353bf36e18db673",
+          "visual_description": "Un agente organiza tres tarjetas translúcidas enlazadas por una flecha sobre una mesa; luz violeta y profundidad.",
+          "purpose": "Mostrar cómo el guion ordena principio, desarrollo y cierre antes de producir imágenes."
+        },
+        {
+          "image_id": "office-agents-20261123-04",
+          "path": "assets/04.png",
+          "sha256": "fa5839e9672bfe127025120f6c75a97bc96ca602bad02a2f0fcf902232a45b3e",
+          "dimensions": [
+            940,
+            1672
+          ],
+          "prompt_sha256": "00e1056dd6bdffa9ff13a354cdb5d44d91079803c4c20fd0764a46e0c62e16d6",
+          "visual_description": "Primer plano sobre el hombro de un agente; sus manos ordenan una cinta ámbar con escenas a distinta profundidad.",
+          "purpose": "Pasar de la secuencia escrita a un recorrido visual coherente, conservando una misma idea."
+        },
+        {
+          "image_id": "office-agents-20261123-05",
+          "path": "assets/05.png",
+          "sha256": "8346b07ac00590e25ac7a695027f2438fafb85e04275a36eecc6d261d2bda71a",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "f008f0a5f536d7ef32642915bed0b612a45819eb940be51f8da31d927c4c0e51",
+          "visual_description": "Un agente extrae un paisaje con montañas y ciudad de una tarjeta; planos de vidrio y acentos coral, violeta y lima.",
+          "purpose": "Explicar la transformación de una idea en una escena ilustrada; recurso conceptual, no demostración de una herramienta real."
+        },
+        {
+          "image_id": "office-agents-20261123-06",
+          "path": "assets/06.png",
+          "sha256": "07bf4c9085bcead6f8ccb333c9f3d9d02e064d59fa09df356606e5c3c273474c",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "484f504815b86b998a0cb45f5ed8d14fa7beb0e5f6fc78beb561a732438e946a",
+          "visual_description": "Un agente dirige una lente sobre una maqueta de paisaje; capas transparentes llevan de malla blanca a una imagen coloreada.",
+          "purpose": "Desarrollar composición, capas y dirección visual; vincular el concepto con una imagen que lo explique."
+        },
+        {
+          "image_id": "office-agents-20261123-07",
+          "path": "assets/07.png",
+          "sha256": "cc5f306bfbd2adf1c3635849a3c78a6d9a4330a113cab0e691bd6a241e059618",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "b0023bdc00db5597db27b80b1b79dd8672905bb33d3910604590de1159d54f8d",
+          "visual_description": "Un agente acomoda tres planos en una tira curva de montaje; una onda sonora continua corre por debajo.",
+          "purpose": "Relacionar montaje de imágenes y continuidad musical como tareas distintas dentro de la misma pieza."
+        },
+        {
+          "image_id": "office-agents-20261123-08",
+          "path": "assets/08.png",
+          "sha256": "272df1641fc1ab520e15da257c00ddfe0baf0696bf100298a86d18ee94223cf1",
+          "dimensions": [
+            1051,
+            1497
+          ],
+          "prompt_sha256": "6881815b67f85c986fd695356778a3e025347217c4e2fda702b1653c0daf0cb9",
+          "visual_description": "Un agente alinea una tira de imágenes dentro de un marco vertical de teléfono; una onda ámbar pasa separada por debajo.",
+          "purpose": "Mostrar la adaptación al formato reel y la continuidad de la mezcla, sin prometer exportaciones reales."
+        },
+        {
+          "image_id": "office-agents-20261123-09",
+          "path": "assets/09.png",
+          "sha256": "e064b636f24de652b65551b81330564fbc8433edcb08603523cbd86fd1186671",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "a8786227fac794a887eda77d9687ee4a5e8c034c28072181ac5a3044d4e39f01",
+          "visual_description": "Un agente examina con una lupa un paisaje vertical; aparecen guías de encuadre y una señal de verificación.",
+          "purpose": "Explicar la revisión de detalles y legibilidad antes de entregar; no presentar esta metáfora como un recibo de control real."
+        },
+        {
+          "image_id": "office-agents-20261123-10",
+          "path": "assets/10.png",
+          "sha256": "1c37a2d684caab57f4a05e7c25237852a7e3f2ca736bdf38e280fd5a5f51b91d",
+          "dimensions": [
+            941,
+            1672
+          ],
+          "prompt_sha256": "b703dc3fb169c7bd2c64dfdd58e864370f06ac04813e29aee61de5792659822b",
+          "visual_description": "Cinco agentes rodean una pantalla vertical con paisaje y un paquete con verificación; composición de cierre en equipo.",
+          "purpose": "Cerrar el recorrido con una pieza integrada y lista para revisar, sin sugerir publicación ni resultados comerciales."
+        }
+      ],
+      "themes": [
+        {
+          "id": "rpa-versus-ai",
+          "match_all_groups": [
+            [
+              "rpa",
+              "automatizacion robotica de procesos"
+            ],
+            [
+              "ia",
+              "inteligencia artificial"
+            ]
+          ],
+          "selection_reason": "Candidatos propios para explicar automatización, reglas, interpretación y control mediante metáforas visuales. Adaptar cada escena al concepto del pedido y justificar su función; no imponer el relato anterior de producción de reels. Registrar reutilización y recreación visual. La revisión semántica del export debe rechazar imágenes irrelevantes; robots y señales no acreditan ejecución ni capacidad real.",
+          "purpose_by_image_id": {
+            "office-agents-20261123-01": "Abrir con una solicitud y el objetivo humano del proceso. La tarjeta ilustra una entrada; no afirmar que esta escena ejecuta RPA o IA.",
+            "office-agents-20261123-02": "Mostrar un flujo que conecta herramientas y pasos. Explicar editorialmente que una automatización puede combinar reglas RPA con una tarea de IA; los robots son una metáfora.",
+            "office-agents-20261123-03": "Ilustrar una secuencia de instrucciones predeterminadas: ordenar tarjetas según reglas representa el tipo de tarea repetitiva apropiado para RPA, sin afirmar que el robot razona.",
+            "office-agents-20261123-04": "Ilustrar la planificación del recorrido de una entrada a un resultado. Explicar qué pasos quedan definidos por reglas y dónde puede intervenir una decisión con IA, sin atribuir comprensión a la imagen.",
+            "office-agents-20261123-05": "Usar la creación de una escena como ejemplo ilustrativo de IA generativa: producir contenido a partir de una indicación se diferencia de repetir una secuencia fija. No afirmar que toda IA genera imágenes.",
+            "office-agents-20261123-06": "Explicar entrada, transformación y salida mediante capas de una imagen. Relacionar esta metáfora con una tarea de IA sobre contenido; no presentarla como prueba de precisión o inteligencia.",
+            "office-agents-20261123-07": "Ilustrar el ensamblado de pasos en un orden previsto: una automatización por reglas puede ejecutar tareas repetibles. La tira y la pista son una analogía de secuencia, no un software RPA real.",
+            "office-agents-20261123-08": "Ilustrar la integración de un resultado dentro de un flujo automatizado y un formato de salida definido. Explicar que incorporar IA no elimina reglas ni pasos del proceso.",
+            "office-agents-20261123-09": "Explicar que los resultados necesitan validación: reglas y controles explícitos para RPA, más revisión de errores e incertidumbre cuando se usa IA. La lupa es una metáfora, no una evaluación ejecutada.",
+            "office-agents-20261123-10": "Cerrar con un resultado revisable de un flujo que combina tareas adecuadas a reglas y a IA. Evitar prometer autonomía total, exactitud, ahorro o publicación por la ilustración del equipo."
+          }
+        },
+        {
+          "id": "intelligent-automation",
+          "match_all_groups": [
+            [
+              "automatizacion",
+              "automatizar",
+              "flujos",
+              "workflow",
+              "workflows"
+            ],
+            [
+              "ia",
+              "inteligencia artificial",
+              "agentes",
+              "decisiones"
+            ]
+          ],
+          "selection_reason": "Candidatos propios para explicar automatización, reglas, interpretación y control mediante metáforas visuales. Adaptar cada escena al concepto del pedido y justificar su función; no imponer el relato anterior de producción de reels. Registrar reutilización y recreación visual. La revisión semántica del export debe rechazar imágenes irrelevantes; robots y señales no acreditan ejecución ni capacidad real.",
+          "purpose_by_image_id": {
+            "office-agents-20261123-01": "Abrir con una solicitud y el objetivo humano del proceso. La tarjeta ilustra una entrada; no afirmar que esta escena ejecuta RPA o IA.",
+            "office-agents-20261123-02": "Mostrar un flujo que conecta herramientas y pasos. Explicar editorialmente que una automatización puede combinar reglas RPA con una tarea de IA; los robots son una metáfora.",
+            "office-agents-20261123-03": "Ilustrar una secuencia de instrucciones predeterminadas: ordenar tarjetas según reglas representa el tipo de tarea repetitiva apropiado para RPA, sin afirmar que el robot razona.",
+            "office-agents-20261123-04": "Ilustrar la planificación del recorrido de una entrada a un resultado. Explicar qué pasos quedan definidos por reglas y dónde puede intervenir una decisión con IA, sin atribuir comprensión a la imagen.",
+            "office-agents-20261123-05": "Usar la creación de una escena como ejemplo ilustrativo de IA generativa: producir contenido a partir de una indicación se diferencia de repetir una secuencia fija. No afirmar que toda IA genera imágenes.",
+            "office-agents-20261123-06": "Explicar entrada, transformación y salida mediante capas de una imagen. Relacionar esta metáfora con una tarea de IA sobre contenido; no presentarla como prueba de precisión o inteligencia.",
+            "office-agents-20261123-07": "Ilustrar el ensamblado de pasos en un orden previsto: una automatización por reglas puede ejecutar tareas repetibles. La tira y la pista son una analogía de secuencia, no un software RPA real.",
+            "office-agents-20261123-08": "Ilustrar la integración de un resultado dentro de un flujo automatizado y un formato de salida definido. Explicar que incorporar IA no elimina reglas ni pasos del proceso.",
+            "office-agents-20261123-09": "Explicar que los resultados necesitan validación: reglas y controles explícitos para RPA, más revisión de errores e incertidumbre cuando se usa IA. La lupa es una metáfora, no una evaluación ejecutada.",
+            "office-agents-20261123-10": "Cerrar con un resultado revisable de un flujo que combina tareas adecuadas a reglas y a IA. Evitar prometer autonomía total, exactitud, ahorro o publicación por la ilustración del equipo."
+          }
+        },
+        {
+          "id": "office-collaboration",
+          "match_all_groups": [
+            [
+              "agentes",
+              "agente",
+              "agents"
+            ],
+            [
+              "oficina",
+              "equipo",
+              "colaboracion",
+              "coordinacion",
+              "cooperacion",
+              "colaboran"
+            ],
+            [
+              "marketing",
+              "reel",
+              "reels",
+              "contenido",
+              "guion",
+              "montaje",
+              "creativo",
+              "creativa"
+            ]
+          ],
+          "selection_reason": "La idea trata un equipo u oficina de agentes de contenido. Estas ilustraciones propias permiten explicar idea, coordinación, guion, imagen, montaje y calidad. Reutilizar los originales con guion y montaje propios; rotular recreación visual y no afirmar nueva generación ni actividad real. Si alguna escena no encaja, declarar la carencia antes de producir."
+        }
+      ]
+    }
+  ]
+}

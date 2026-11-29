@@ -28,3 +28,8 @@ $env:TEMP = $localTools.temp
 $env:TMP = $localTools.temp
 $env:PIP_CACHE_DIR = $localTools.pip_cache
 $env:npm_config_cache = $localTools.npm_cache
+
+# En shells nuevos (incluidas tareas programadas) la variable de la app no existe.
+# El paquete registrado es la autoridad; no se fija una versión que quede obsoleta.
+. (Join-Path $PSScriptRoot 'resolve-codex-runtime.ps1')
+Resolve-InfiniteCodexAppRuntime | Out-Null
