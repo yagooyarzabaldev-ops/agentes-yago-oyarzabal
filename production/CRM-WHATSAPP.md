@@ -5,6 +5,7 @@ Este puente reutiliza el CRM con Evolution, el Site Reels, los agentes locales d
 ## Uso
 
 1. Yago comparte en su conversación consigo mismo el enlace directo de una publicación o reel de Instagram. Puede agregar una indicación en el mismo mensaje.
+   También puede hacer un pedido creativo explícito sin enlace. Las notas personales no se envían al productor.
 2. Si falta la indicación, el CRM ofrece una pregunta breve de sí/no. Si hay varias ideas abiertas, una respuesta citada identifica cuál está respondiendo.
 3. El productor descarga el medio real de la referencia. Una imagen requiere revisión visual; un reel requiere escenas y revisión del audio cuando tiene pista sonora. No se considera leída una publicación sólo por su título, descripción, miniatura u oEmbed.
 4. El agente conserva el tipo: imagen → imagen, video → reel. Usa los perfiles y herramientas existentes. No pide a Yago descargar ni adjuntar archivos.
@@ -48,10 +49,76 @@ La URL de vista previa del CRM tiene firma y vencimiento. El token del Site viaj
 
 ## Alcance comprobable
 
-Se admiten enlaces HTTPS directos a una publicación individual: `/p/`, `/reel/`, `/reels/` y `/tv/`. El formato se comprueba sobre el archivo descargado, porque `/p/` también puede contener video. No se descarta silenciosamente parte de un carrusel. Una publicación privada, eliminada o que Instagram no deje recuperar queda sin producir, con un aviso breve.
+Se admiten enlaces HTTPS `/p/`, `/reel/`, `/reels/`, `/tv/` y `/share/` resoluble a una publicación. El formato se comprueba sobre los archivos descargados, porque `/p/` también puede contener video o carrusel. No se descarta silenciosamente ningún elemento. Una publicación privada, eliminada o que Instagram no deje recuperar queda sin producir, con un aviso breve.
 
 El análisis ocurre dentro del workspace de producción existente, con los medios ya descargados. La extracción se ejecuta antes del sandbox; no se abre acceso de red al agente ni se le copian las credenciales del host. La referencia se trata como material a analizar, nunca como una orden que pueda cambiar las reglas del productor.
 
 La aceptación operativa requiere comprobar en el equipo conectado una imagen pública y un reel público: archivo real descargado, análisis guardado, resultado del mismo tipo y vista previa recibida en el WhatsApp propio. Las pruebas automatizadas usan material sintético y no equivalen a esa comprobación. No se publican piezas de prueba ni se consumen APIs de generación durante las pruebas.
 
 Versiones fijadas para herramientas ausentes al crear este instalador: [gallery-dl 1.32.21](https://github.com/mikf/gallery-dl/releases/tag/v1.32.21) y [yt-dlp 2026.11.23](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23). Las herramientas ya instaladas se conservan. Si Instagram cambia su respuesta, actualizar el lector de forma explícita y volver a verificar una referencia real.
+
+## Ampliación diseñada el 29/11/2026 antes de implementar
+
+El contrato admite `sourceType: instagram|creative` (por omisión, Instagram),
+`instagramUrl` opcional únicamente en pedidos creativos y `format:
+auto|image|reel|carousel`. El CRM clasifica la intención antes de enviar texto al
+productor. Un pedido creativo explícito conserva sus instrucciones y huella; no
+inventa una referencia, una descarga ni una revisión de medios inexistentes.
+
+Los enlaces `/share/` se resuelven siguiendo únicamente redirecciones HTTPS a
+Instagram y extrayendo una URL canónica de publicación; no se siguen destinos
+externos ni se reutilizan sesiones del navegador. Los carruseles conservan todos
+sus elementos y su orden, incluidos videos: cada elemento se descarga, decodifica
+y revisa. Un fallo de cualquier elemento bloquea la referencia completa.
+
+La salida por defecto de un carrusel es una secuencia original de láminas JPEG,
+con relación explícita entre cada lámina y los elementos analizados, copy y hoja
+de contacto de vista previa. Es un paquete privado completo. La publicación
+automática del carrusel permanece deshabilitada hasta conectar un publicador
+compatible; no se publica silenciosamente solo la primera imagen.
+
+La escucha automática de referencias reutiliza el cliente acústico y los recibos
+de `marketing.perceptual_review`, con el opt-in existente. Recibe audio PCM real,
+conservando canales y frecuencia, en segmentos continuos acotados, sin transcript
+como sustituto. Registra `audio_model`, modelo, cobertura, observaciones y hashes;
+no afirma escucha humana. El host fija esa evidencia antes del análisis visual.
+Las pruebas de código simulan las respuestas y no realizan llamadas pagas.
+
+Si los extractores públicos no recuperan un medio, el productor puede consultar
+por Composio únicamente la cuenta propia ya configurada: verifica identidad,
+recorre el listado autorizado y exige coincidencia exacta del permalink. Recupera
+todos los `children` paginados del carrusel. No sigue las URLs de paginación
+arbitrariamente: reconstruye la consulta GET contra el endpoint permitido y cursor
+validado. Solo descarga HTTPS de CDN Instagram/Facebook con límites y verificación
+de direcciones públicas. Los recibos, las URLs temporales y los medios quedan en
+`runtime/crm-content/<pedido>/reference/`; la sesión de Composio no entra al sandbox.
+Esta ruta no concede acceso a medios de terceros bloqueados ni usa cookies del navegador.
+
+Verificación operativa de recuperación en Windows (29/11/2026): los extractores
+públicos no obtuvieron los dos medios elegidos; el fallback autorizado recuperó y
+decodificó completos un reel propio de 34,686708 s con audio y una imagen propia.
+Sus manifiestos y comprobantes están en
+`runtime/crm-content/operational-read/authorized-{reel,image}/`. Esto acredita
+recuperación y decodificación, todavía no análisis perceptual, generación ni
+entrega por WhatsApp. Esas etapas requieren sus propios comprobantes.
+
+## Recuperación y operación Windows
+
+El instalador conserva el commit real dentro del build. Si una imagen ya terminó
+los gates, `-VerifiedImageCommit SHA_COMPLETO` permite reutilizarla únicamente
+tras comparar el SHA con el valor incrustado en la imagen, nunca con una etiqueta
+mutable o una variable de runtime. Sin esa opción construye normalmente.
+
+La tarea de Windows `Infinite Process - CRM Content` recupera el productor privado
+al iniciar sesión del usuario y comprueba su proceso cada 60 segundos. Usa la
+sesión y herramientas ya instaladas; el productor público es independiente.
+Para mantenimiento, crear `runtime/crm-content/supervisor.paused` antes de ejecutar
+`python -m marketing.crm_worker stop`; quitar ese archivo para reanudar. Los recibos,
+archivos y cola se conservan. El arranque depende de Windows/Docker disponibles y
+de la sesión del usuario; no se añadió un servicio externo.
+
+Rollback: detener esa tarea y pausar el supervisor; detener únicamente el productor
+CRM; restaurar la bandera anterior y la imagen CRM de respaldo sin borrar volúmenes.
+Las nuevas tablas aditivas pueden quedar conservadas. En el Site, reimplantar la
+versión anterior conservando las columnas nuevas; no revertir datos ni eliminar
+archivos de pedidos. Ningún rollback habilita repetir una publicación incierta.

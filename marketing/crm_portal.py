@@ -60,9 +60,14 @@ class CrmPortal(Portal):
         job_id, run_id = validate_id(job_id), validate_id(run_id)
         path = Path(path)
         mime = {'.mp4': 'video/mp4', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp'}.get(path.suffix.lower())
-        if kind not in ('image', 'reel', 'thumbnail') or not mime or not path.is_file() or file_digest(path) != expected_sha:
+        if kind not in ('image', 'reel', 'thumbnail', 'carousel') or not mime or not path.is_file() or file_digest(path) != expected_sha:
             raise AppError('El archivo CRM no coincide con la entrega revisada.')
-        receipt_path = self.root / job_id / f'upload-{run_id}-{kind}.json'
+        legacy_receipt = self.root / job_id / f'upload-{run_id}-{kind}.json'
+        receipt_path = self.root / job_id / f'upload-{run_id}-{kind}-{expected_sha[:20]}.json'
+        if legacy_receipt.is_file():
+            receipt = json.loads(legacy_receipt.read_text(encoding='utf-8'))
+            if receipt.get('sha256') == expected_sha:
+                receipt_path = legacy_receipt
         if receipt_path.is_file():
             receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
             if receipt.get('state') != 'verified' or receipt.get('sha256') != expected_sha:

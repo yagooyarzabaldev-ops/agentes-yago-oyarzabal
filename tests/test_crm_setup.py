@@ -7,10 +7,22 @@ from unittest.mock import Mock, patch
 
 from marketing.config import AppError
 from marketing.crm_setup import (crm_command, enable_flag, extractor_options,
-                                 instagram_options, run_command, write_private_json)
+                                 instagram_options, run_command, write_private_json, verify_existing_image)
 
 
 class CrmSetupTests(unittest.TestCase):
+    def test_prebuilt_image_must_match_embedded_commit_before_activation(self):
+        with patch('marketing.crm_setup.run_command', return_value='a' * 40):
+            verify_existing_image(Path('.'), 'a' * 40)
+            with self.assertRaises(AppError):
+                verify_existing_image(Path('.'), 'b' * 40)
+
+    def test_invalid_prebuilt_commit_does_not_run_docker(self):
+        with patch('marketing.crm_setup.run_command') as command:
+            with self.assertRaises(AppError):
+                verify_existing_image(Path('.'), 'latest')
+            command.assert_not_called()
+
     def test_reuses_extractors_without_creating_another_tool_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

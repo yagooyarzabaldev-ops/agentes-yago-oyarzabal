@@ -18,13 +18,15 @@ from pathlib import Path
 
 from .composio_instagram import InstagramPublisher
 from .composio_instagram_image import InstagramImagePublisher
-from .config import AppError
+from .config import AppError, Config
 from .crm_portal import CrmPortal
-from .crm_production import (prepare_analysis, prepare_production, validate_source_review, validate_production)
+from .crm_owned_reference import ComposioOwnedReference
+from .crm_production import (creative_evidence, output_kind, prepare_analysis, prepare_production, validate_source_review, validate_production)
+from .crm_reference_audio import attach_audio_evidence, review_reference_audio
 from .instagram_reference import InstagramResolver, ReferenceError, find_extractor
 from .portal import validate_id
 from .portal_worker import (brief_fingerprint, codex_command, find_codex, load_json, run_codex, safe_target)
-from .store import Store, file_digest, now, write_json
+from .store import Store, digest, file_digest, now, write_json
 from .telemetry import activity, process_probe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +43,8 @@ def public_failure(error, stage):
 
 def publisher_for(package, state):
     kind = package.get('media_type', 'REELS')
+    if kind == 'CAROUSEL':
+        raise AppError('El carrusel es privado; no hay un publicador compatible habilitado.')
     return (InstagramImagePublisher if kind == 'IMAGE' else InstagramPublisher)(package, state)
 
 
@@ -51,7 +55,10 @@ def publication_package(options, kind, paths):
         raise AppError('Falta la cuenta existente de Composio para preparar la publicación.')
     package = {key: target[key] for key in (*keys, 'api_version') if key in target}
     package['caption_file'] = str(paths['copy'])
-    if kind == 'image':
+    if kind == 'carousel':
+        package.update(media_type='CAROUSEL', publicationSupported=False,
+                       contact_sheet=str(paths['carousel']), images=[str(path) for path in paths['items']])
+    elif kind == 'image':
         package.update(media_type='IMAGE', image=str(paths['image']))
     else:
         if type(target.get('share_to_feed')) is not bool:
@@ -61,19 +68,28 @@ def publication_package(options, kind, paths):
     return package
 
 
+def private_carousel_snapshot(package):
+    return {'username': package['username'], 'fingerprint': digest({
+        'package': package, 'contact': file_digest(package['contact_sheet']),
+        'images': [file_digest(path) for path in package['images']],
+        'copy': file_digest(package['caption_file'])})}
+
+
 class CrmWorker:
     def __init__(self, portal=None, root=None, *, resolver=None, executor=run_codex,
                  source_validator=validate_source_review, output_validator=validate_production,
-                 publisher_factory=publisher_for):
+                 publisher_factory=publisher_for, audio_reviewer=review_reference_audio):
         self.root = Path(root or ROOT).resolve()
         self.portal = portal or CrmPortal(root=self.root)
         self.options = self.portal.options
         self.runtime = self.root / 'runtime/crm-content'
         self.runtime.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.runtime)
-        self.resolver = resolver or InstagramResolver(self.options.get('extractors'))
+        self.resolver = resolver or InstagramResolver(self.options.get('extractors'),
+            authorized_resolver=ComposioOwnedReference(self.options.get('instagram', {})))
         self.executor, self.source_validator, self.output_validator = executor, source_validator, output_validator
         self.publisher_factory = publisher_factory
+        self.audio_reviewer = audio_reviewer
         self.worker_id = uuid.uuid4().hex
         self.pid = os.getpid()
         self.process_identity = process_probe(self.pid)[1]
@@ -101,15 +117,26 @@ class CrmWorker:
         if (current.get('runId') != run_id or current.get('state') not in states
                 or current.get('organizationId') != self.portal.organization
                 or current.get('instagramUrl') != expected.get('instagramUrl')
+                or current.get('sourceType', 'instagram') != expected.get('sourceType', 'instagram')
+                or current.get('requestedFormat') != expected.get('requestedFormat')
                 or current.get('instructions') != expected.get('instructions')):
             raise AppError('El pedido CRM cambió durante la producción.')
         return current
 
     def execute(self, executable, workspace, log_path, prompt, agent, job_id):
+        last_check, canceled = 0.0, False
+        def should_stop():
+            nonlocal last_check, canceled
+            if self.stopped() or canceled:
+                return True
+            if time.monotonic() - last_check > 10:
+                last_check = time.monotonic()
+                canceled = self.portal.get(job_id)['job'].get('state') == 'canceled'
+            return canceled
         with activity(self.root, agent, 'Análisis de referencia CRM' if agent == '12-referencias' else 'Producción de contenido CRM',
                       job_id=job_id, source='local_command'):
             self.executor(codex_command(executable, workspace, workspace / 'result.json'),
-                          workspace, log_path, self.stopped, prompt=prompt)
+                          workspace, log_path, should_stop, prompt=prompt)
 
     def fail(self, job, run_id, record, receipt_path, error, stage):
         record.update(state='failed', stage=stage, error_type=type(error).__name__, detail=str(error), failed_at=now())
@@ -117,6 +144,10 @@ class CrmWorker:
         (receipt_path.parent / (stage + '-error.log')).write_text(traceback.format_exc(), encoding='utf-8')
         try:
             current = self.portal.get(job['id'])['job']
+            if current.get('state') == 'canceled':
+                record.update(state='canceled', canceled_at=now())
+                write_json(receipt_path, record)
+                return {'id': job['id'], 'state': 'canceled'}
             if current.get('runId') == run_id and current.get('state') not in ('ready', 'failed', 'published'):
                 self.operation(current, 'fail', run_id, message=public_failure(error, stage))
         except Exception as notify_error:
@@ -147,58 +178,87 @@ class CrmWorker:
             self.status('busy', job_id=job_id, phase=stage)
             record.update(state=stage, job=job)
             write_json(receipt_path, record)
-            source = self.resolver.resolve(job['instagramUrl'], receipt_path.parent / 'reference')
+            creative = job.get('sourceType', 'instagram') == 'creative'
+            source = None if creative else self.resolver.resolve(job['instagramUrl'], receipt_path.parent / 'reference')
             stage = 'analyzing'
             job = self.operation(job, 'update', run_id, state=stage)
-            analysis = receipt_path.parent / 'analysis'
-            prepare_analysis(self.root, source, analysis)
-            analysis_source_hash = file_digest(analysis / 'source.json')
-            self.status('busy', job_id=job_id, phase=stage)
-            self.execute(executable, analysis, receipt_path.parent / 'analysis.codex.log',
+            analysis, review = receipt_path.parent / 'analysis', None
+            if creative:
+                source_evidence = creative_evidence(job)
+            else:
+                prepare_analysis(self.root, source, analysis)
+                analysis_source_hash = file_digest(analysis / 'source.json')
+                self.status('busy', job_id=job_id, phase=stage)
+                if source['hasAudio']:
+                    with activity(self.root, '11-control-calidad', 'Análisis acústico real de referencia CRM', job_id=job_id, source='local_command'):
+                        self.audio_reviewer(analysis, Config(root=self.root))
+                audio_manifest = analysis / 'source-audio-review.json'
+                audio_hash = file_digest(audio_manifest) if audio_manifest.is_file() else None
+                self.execute(executable, analysis, receipt_path.parent / 'analysis.codex.log',
                          'Analizá el medio local de source.json siguiendo AGENTS.md; escribí source-review.json y el resultado estructurado.\n',
                          '12-referencias', job_id)
-            if file_digest(analysis / 'source.json') != analysis_source_hash:
-                raise AppError('El manifiesto de referencia cambió durante el análisis.')
-            review, source_evidence = self.source_validator(analysis)
+                if (file_digest(analysis / 'source.json') != analysis_source_hash
+                        or (file_digest(audio_manifest) if audio_manifest.is_file() else None) != audio_hash):
+                    raise AppError('El manifiesto o la evidencia acústica cambió durante el análisis.')
+                attach_audio_evidence(analysis)
+                review, source_evidence = self.source_validator(analysis)
+            kind = output_kind(job, source)
             stage = 'producing'
-            job = self.operation(job, 'update', run_id, state=stage, format=source['kind'],
+            job = self.operation(job, 'update', run_id, state=stage, format=kind,
                                  referenceEvidence=source_evidence, localJob='crm:' + job_id)
             workspace = receipt_path.parent / 'production'
             brief = prepare_production(self.root, job, source, review, workspace, run_id)
-            source_manifest_sha = file_digest(workspace / 'source.json')
-            review_sha = file_digest(workspace / 'source-review.json')
-            record.update(state=stage, kind=source['kind'], workspace=str(workspace), sourceEvidence=source_evidence,
+            if source and source['hasAudio']:
+                shutil.copytree(analysis / 'reference-acoustic', workspace / 'reference-acoustic')
+                shutil.copyfile(analysis / 'source-audio-review.json', workspace / 'source-audio-review.json')
+            source_manifest_sha = file_digest(workspace / 'source.json') if source else None
+            review_sha = file_digest(workspace / 'source-review.json') if source else None
+            record.update(state=stage, kind=kind, workspace=str(workspace), sourceEvidence=source_evidence,
                           input_fingerprint=brief['input_fingerprint'])
             write_json(receipt_path, record)
             self.status('busy', job_id=job_id, phase=stage)
-            noun = 'imagen estática' if source['kind'] == 'image' else 'reel'
+            noun = {'image': 'imagen estática', 'reel': 'reel', 'carousel': 'secuencia de láminas del carrusel'}[kind]
             self.execute(executable, workspace, receipt_path.parent / 'production.codex.log',
                          f'Producí la {noun} de brief.json siguiendo AGENTS.md y source-review.json; entregá archivos reales y el reporte estructurado.\n',
-                         '04-director-visual' if source['kind'] == 'image' else '09-montaje', job_id)
+                         '09-montaje' if kind == 'reel' else '04-director-visual', job_id)
             current_brief = load_json(workspace / 'brief.json')
             if (brief_fingerprint(current_brief) != record['input_fingerprint']
-                    or file_digest(workspace / 'source.json') != source_manifest_sha
-                    or file_digest(workspace / 'source-review.json') != review_sha):
+                    or source and (file_digest(workspace / 'source.json') != source_manifest_sha
+                                   or file_digest(workspace / 'source-review.json') != review_sha)):
                 raise AppError('Las entradas cambiaron durante la producción CRM.')
-            paths, output_evidence = self.output_validator(workspace, source['kind'])
-            package = publication_package(self.options, source['kind'], paths)
-            publisher = self.publisher_factory(package, receipt_path.parent / 'publication/state.json')
-            snap = publisher.snapshot()  # Local package only: no social writes or account reads.
+            try:
+                paths, output_evidence = self.output_validator(workspace, kind)
+            except AppError as error:
+                if kind != 'reel' or getattr(error, 'code', '') != 'review_pending':
+                    raise
+                from .perceptual_review import review_workspace
+                with activity(self.root, '11-control-calidad', 'Revisión completa del reel CRM exportado', job_id=job_id, source='local_command'):
+                    review_workspace(workspace, config=Config(root=self.root))
+                paths, output_evidence = self.output_validator(workspace, kind)
+            package = publication_package(self.options, kind, paths)
+            snap = (private_carousel_snapshot(package) if kind == 'carousel' else
+                    self.publisher_factory(package, receipt_path.parent / 'publication/state.json').snapshot())
             package_path = receipt_path.parent / 'publication/package.json'
             write_json(package_path, package)
-            record.update(state='verified', outputEvidence=output_evidence, paths={key: str(path) for key, path in paths.items()},
+            record.update(state='verified', outputEvidence=output_evidence,
+                          paths={key: [str(p) for p in path] if isinstance(path, list) else str(path) for key, path in paths.items()},
                           publicationFingerprint=snap['fingerprint'], package=str(package_path),
                           package_sha256=file_digest(package_path))
             write_json(receipt_path, record)
             job = self.guard(job, run_id, ('producing',))
-            asset_id = self.portal.upload(job_id, run_id, source['kind'], paths[source['kind']], output_evidence['sha256'])
+            asset_id = self.portal.upload(job_id, run_id, kind, paths[kind], output_evidence['sha256'])
             thumbnail = (self.portal.upload(job_id, run_id, 'thumbnail', paths['thumbnail'], file_digest(paths['thumbnail']))
-                         if source['kind'] == 'reel' else None)
-            body = {'kind': source['kind'], 'assetId': asset_id, 'localJob': 'crm:' + job_id,
-                    'evidence': {'source': source_evidence, 'output': {key: output_evidence[key] for key in ('sha256', 'visualReview', 'audioReview') if key in output_evidence}},
+                         if kind == 'reel' else None)
+            body = {'kind': kind, 'assetId': asset_id, 'localJob': 'crm:' + job_id,
+                    'evidence': {'source': source_evidence, 'output': {key: output_evidence[key] for key in ('sha256', 'visualReview', 'audioReview', 'items') if key in output_evidence}},
                     'caption': Path(paths['copy']).read_text(encoding='utf-8-sig').strip(),
                     'publicationTarget': {'platform': 'instagram', 'username': snap['username']},
                     'publicationFingerprint': snap['fingerprint']}
+            if kind == 'carousel':
+                body['publicationSupported'] = False
+                body['items'] = [{'index': index, 'kind': 'image', 'sha256': file_digest(path),
+                                  'assetId': self.portal.upload(job_id, run_id, 'image', path, file_digest(path))}
+                                 for index, path in enumerate(paths['items'])]
             if thumbnail:
                 body['thumbnailId'] = thumbnail
             record.update(state='delivery_pending', result=body)
@@ -208,7 +268,7 @@ class CrmWorker:
                 raise AppError('Reels no confirmó la entrega CRM.')
             record.update(state='ready', ready_at=now())
             write_json(receipt_path, record)
-            return {'id': job_id, 'state': 'ready', 'kind': source['kind']}
+            return {'id': job_id, 'state': 'ready', 'kind': kind}
         except Exception as error:
             # A lost delivery response is reconciled by read before notifying failure.
             if record.get('state') == 'delivery_pending':
@@ -223,6 +283,8 @@ class CrmWorker:
             return self.fail(job, run_id, record, receipt_path, error, stage)
 
     def publish_one(self, candidate):
+        if candidate.get('result', {}).get('publicationSupported') is False or candidate.get('result', {}).get('kind') == 'carousel':
+            raise AppError('La publicación del carrusel no está habilitada; el paquete privado se conserva.')
         job_id = validate_id(candidate['id'])
         base = self.receipt(job_id).parent
         receipt_path = base / 'publication/request.json'
@@ -288,9 +350,14 @@ class CrmWorker:
         # reconciled, never rerun from scratch or silently left claimed forever.
         for path in sorted(self.runtime.glob('*/production.json')):
             record = load_json(path)
-            if record.get('state') in ('ready', 'failed') and not record.get('failure_notification_pending'):
+            if record.get('state') in ('ready', 'failed', 'canceled') and not record.get('failure_notification_pending'):
                 continue
             current = self.portal.get(record['id'])['job']
+            if current.get('state') == 'canceled':
+                record.update(state='canceled', canceled_at=now())
+                record.pop('failure_notification_pending', None)
+                write_json(path, record)
+                continue
             expected_result = record.get('result', {})
             if (current.get('state') in ('ready', 'publishing', 'published') and expected_result.get('assetId')
                     and current.get('result', {}).get('assetId') == expected_result['assetId']

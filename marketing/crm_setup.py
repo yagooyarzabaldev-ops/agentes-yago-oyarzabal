@@ -172,7 +172,16 @@ def check_crm_health():
     raise AppError('El CRM no confirmó su reinicio. La conexión quedó preparada y puede retomarse.')
 
 
-def activate(crm_root, tools_root, *, root=None):
+def verify_existing_image(crm_root, commit):
+    if not re.fullmatch(r'[a-f0-9]{40}', commit):
+        raise AppError('El commit de imagen verificada no es válido.')
+    built = run_command(['docker', 'run', '--rm', '--entrypoint', 'node', 'crm-ia:local', '-p',
+                         "require('./.next/required-server-files.json').config.env.NEXT_PUBLIC_BUILD_COMMIT"], cwd=crm_root)
+    if built != commit:
+        raise AppError('La imagen disponible no corresponde al build verificado; no se desplegó.')
+
+
+def activate(crm_root, tools_root, *, root=None, verified_image_commit=None):
     config = Config(root=root)
     crm_root = Path(crm_root).resolve()
     for name in ('docker-compose.infinite.yml', '.env.infinite', 'scripts/infinite/configure-content-bridge.ts'):
@@ -187,7 +196,13 @@ def activate(crm_root, tools_root, *, root=None):
     extractors = extractor_options(options.get('extractors', {}), Path(tools_root))
     instagram = instagram_options(options.get('instagram', {}), ComposioCLI(config.runtime / 'crm-content/setup'))
     print('Construyendo el CRM y aplicando sus migraciones...', flush=True)
-    run_command(COMPOSE + ['build', 'app'], cwd=crm_root, timeout=1800)
+    if verified_image_commit:
+        verify_existing_image(crm_root, verified_image_commit)
+    else:
+        source_commit = run_command(['git', 'rev-parse', 'HEAD'], cwd=crm_root)
+        if not re.fullmatch(r'[a-f0-9]{40}', source_commit):
+            raise AppError('No se pudo identificar la versión del CRM que se desplegará.')
+        run_command(COMPOSE + ['build', '--build-arg', f'SOURCE_COMMIT={source_commit}', 'app'], cwd=crm_root, timeout=1800)
     run_command(COMPOSE + ['run', '--rm', '--no-deps', '-T', '--entrypoint', 'node', 'app', '/app/migrate.mjs'],
                 cwd=crm_root, timeout=180)
     print('Conectando CRM y Reels con una credencial propia...', flush=True)
@@ -216,6 +231,10 @@ def activate(crm_root, tools_root, *, root=None):
         started = {}
     if not isinstance(started, dict) or started.get('running') is not True:
         raise AppError('El productor CRM no confirmó su inicio.')
+    if os.name == 'nt':
+        print('Configurando recuperación del productor al iniciar sesión...', flush=True)
+        run_command(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', str(config.root / 'scripts/install-crm-worker-recovery.ps1')], cwd=config.root)
     return {'state': 'active', 'organizationId': connection['organizationId'],
             'portalUrl': portal.url, 'instagram': instagram['username'],
             'note': 'Conexión activada. La lectura de una referencia real se verifica con el primer pedido.'}
@@ -225,9 +244,10 @@ def main():
     parser = argparse.ArgumentParser(description='Conectar los servicios existentes CRM y Reels en el equipo productor.')
     parser.add_argument('--crm-root', required=True)
     parser.add_argument('--tools-root', default='D:/Herramientas/marketing/instagram-reference')
+    parser.add_argument('--verified-image-commit', help='Reutilizar solo una imagen ya comprobada con este commit de build exacto.')
     args = parser.parse_args()
     try:
-        print(json.dumps(activate(args.crm_root, args.tools_root), ensure_ascii=False))
+        print(json.dumps(activate(args.crm_root, args.tools_root, verified_image_commit=args.verified_image_commit), ensure_ascii=False))
     except AppError as exc:
         print(str(exc), file=sys.stderr)
         return 1

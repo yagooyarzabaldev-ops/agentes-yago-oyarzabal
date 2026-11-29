@@ -88,7 +88,7 @@ class InstagramExtractionTests(unittest.TestCase):
     def test_link_validation_blocks_noninstagram_credentials_local_urls(self):
         for url in ('http://instagram.com/p/A/', 'https://instagram.com.evil.test/p/A/', 'https://u:p@instagram.com/p/A/',
                     'https://127.0.0.1/p/A/', 'file:///tmp/source', 'https://instagram.com:444/p/A/',
-                    'https://instagram.com/accounts/login/', 'https://instagram.com/share/reel/unknown/'):
+                    'https://instagram.com/accounts/login/', 'https://instagram.com/share/accounts/unknown/'):
             with self.subTest(url=url), self.assertRaises(ReferenceError):
                 canonical_url(url)
 
@@ -105,7 +105,10 @@ class InstagramExtractionTests(unittest.TestCase):
         value = [[2, {'category': 'instagram'}], [3, CDN, {'extension': 'jpg', 'description': 'Fixture'}]]
         self.assertEqual(gallery_media(value)['kind'], 'image')
         self.assertEqual(gallery_media([[3, CDN.replace('.jpg', '.mp4'), {'extension': 'mp4'}]])['kind'], 'reel')
-        for invalid in ([[2, {'thumbnail': CDN}]], [[3, CDN, {'extension': 'jpg'}]] * 2, {'thumbnail': CDN}):
+        carousel = gallery_media([[3, CDN, {'extension': 'jpg'}], [3, CDN.replace('image', 'second'), {'extension': 'jpg'}]])
+        self.assertEqual(carousel['kind'], 'carousel')
+        self.assertEqual(len(carousel['items']), 2)
+        for invalid in ([[2, {'thumbnail': CDN}]], {'thumbnail': CDN}):
             with self.assertRaises(ReferenceError):
                 gallery_media(invalid)
 
@@ -386,6 +389,66 @@ class CrmWorkerTests(unittest.TestCase):
         self.assertEqual(self.portal.uploads, [])
         self.assertEqual(self.portal.job['failureMessage'], 'No pude leer esta publicación de Instagram.')
         self.assertNotIn('secret', self.portal.job['failureMessage'])
+
+    def test_creative_image_bypasses_reference_and_only_produces_explicit_request(self):
+        self.portal.job.update(sourceType='creative', instagramUrl=None, format='image',
+                               instructions='Haceme una imagen sobre agentes de inteligencia artificial.')
+        result = self.generate()
+        self.assertEqual(result['state'], 'ready')
+        self.resolver.resolve.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.portal.uploads, ['image'])
+        source = self.portal.job['result']['evidence']['source']
+        self.assertEqual(source['origin'], 'creative')
+        self.assertNotIn('visualReview', source)
+        self.assertEqual(len(source['requestSha256']), 64)
+        self.assertEqual(FakePublisher.writes, [])
+
+    def test_empty_creative_request_is_not_generated(self):
+        self.portal.job.update(sourceType='creative', instagramUrl=None, format='image', instructions='')
+        self.assertEqual(self.generate()['state'], 'failed')
+        self.resolver.resolve.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_creative_carousel_delivers_every_slide_without_a_social_publisher(self):
+        self.portal.job.update(sourceType='creative', instagramUrl=None, format='carousel',
+                               instructions='Creame un carrusel sobre agentes de inteligencia artificial.')
+        def execute(command, workspace, log_path, stop, *, prompt):
+            self.calls.append((str(workspace), prompt))
+            fixture_image(workspace / 'output/contacto.jpg', color='white')
+            for index, color in enumerate(('blue', 'red', 'green', 'yellow', 'purple')):
+                fixture_image(workspace / f'output/slide-{index+1:02d}.jpg', color=color)
+            (workspace / 'output/copy.txt').write_text('Copy del carrusel sintético.', encoding='utf-8')
+            write_json(workspace / 'result.json', {'status': 'ready'})
+        def validator(workspace, kind):
+            self.assertEqual(kind, 'carousel')
+            contact = workspace / 'output/contacto.jpg'
+            items = [workspace / f'output/slide-{index+1:02d}.jpg' for index in range(5)]
+            return {'carousel': contact, 'items': items, 'copy': workspace / 'output/copy.txt'}, {
+                'sha256': file_digest(contact), 'visualReview': True,
+                'items': [{'index': index, 'sha256': file_digest(path), 'visualReview': True} for index, path in enumerate(items)]}
+        self.worker.executor, self.worker.output_validator = execute, validator
+        self.worker.publisher_factory = unittest.mock.Mock(side_effect=AssertionError('No social publisher for private carousel'))
+        self.assertEqual(self.generate()['state'], 'ready')
+        result = self.portal.job['result']
+        self.assertFalse(result['publicationSupported'])
+        self.assertEqual(len(result['items']), 5)
+        self.assertEqual([row['index'] for row in result['items']], list(range(5)))
+        self.assertEqual(self.portal.uploads, ['carousel'] + ['image'] * 5)
+        self.worker.publisher_factory.assert_not_called()
+        self.publish_command()
+        with self.assertRaisesRegex(AppError, 'carrusel'):
+            self.worker.process_one(self.portal.get('job1')['job'])
+
+    def test_canceled_request_never_generates_or_notifies_failure(self):
+        self.portal.job['state'] = 'canceled'
+        self.assertEqual(self.generate()['state'], 'skipped')
+        self.assertEqual(self.calls, [])
+        job = self.portal.job
+        write_json(self.worker.receipt(job['id']), {'id': job['id'], 'runId': 'old-run', 'state': 'producing'})
+        self.worker.once()
+        self.assertEqual(json.loads(self.worker.receipt(job['id']).read_text())['state'], 'canceled')
+        self.assertFalse(any(action == 'fail' for action, _ in self.portal.operations))
 
     def test_pending_reference_review_blocks_generation(self):
         self.worker.source_validator = lambda workspace: (_ for _ in ()).throw(AppError('listening unavailable'))

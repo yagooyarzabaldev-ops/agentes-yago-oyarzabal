@@ -6,6 +6,7 @@ cookies, login workarounds, thumbnail substitutes, remote execution or new AI AP
 from __future__ import annotations
 
 import ipaddress
+import html
 import json
 import math
 import re
@@ -23,6 +24,7 @@ from .store import file_digest, write_json
 MAX_BYTES = 250 * 1024 * 1024
 MAX_SECONDS = 600
 MAX_METADATA = 4 * 1024 * 1024
+MAX_ITEMS = 20
 PUBLIC_ERROR = 'No pude leer esta publicación de Instagram.'
 
 
@@ -44,13 +46,69 @@ def canonical_url(value):
     if (p.scheme != 'https' or p.hostname not in ('instagram.com', 'www.instagram.com')
             or p.username or p.password or port not in (None, 443)):
         raise ReferenceError('invalid_url', 'Solo se admiten publicaciones HTTPS de Instagram.')
-    if p.path.startswith('/share/'):
-        raise ReferenceError('unsupported_url', 'El enlace compartido necesita resolverse a su publicación original.')
+    if re.fullmatch(r'/share/(?:(?:p|r|reel|reels|tv)/)?[A-Za-z0-9_-]{1,128}/?', p.path):
+        query = sorted((key, value) for key, value in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                       if not re.fullmatch(r'igsh|igshid|fbclid|utm_.+', key, re.I))
+        return 'https://www.instagram.com' + p.path.rstrip('/') + '/' + ('?' + urllib.parse.urlencode(query) if query else '')
     match = re.fullmatch(r'/(?:[A-Za-z0-9_.]{1,30}/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{1,64})/?', p.path)
     if not match:
         raise ReferenceError('unsupported_url', 'El enlace no identifica una publicación individual.')
     kind = 'reel' if match[1] == 'reels' else match[1]
     return f'https://www.instagram.com/{kind}/{match[2]}/'
+
+
+class InstagramRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _instagram_destination(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _instagram_destination(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        safe = (parsed.scheme == 'https' and parsed.hostname in ('instagram.com', 'www.instagram.com')
+                and not parsed.username and not parsed.password and parsed.port in (None, 443))
+    except (TypeError, ValueError):
+        safe = False
+    if not safe:
+        raise ReferenceError('unsafe_redirect', 'Instagram redirigió fuera de su dominio HTTPS.')
+
+
+def resolve_share(url, opener=None):
+    url = canonical_url(url)
+    if '/share/' not in url:
+        return url
+    opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), InstagramRedirect())
+    request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 InfiniteProcess-CRMReference/1.0'})
+    try:
+        with opener.open(request, timeout=30) as response:
+            _instagram_destination(response.url)
+            try:
+                resolved = canonical_url(response.url)
+                if '/share/' not in resolved:
+                    return resolved
+            except ReferenceError:
+                pass
+            content = response.read(MAX_METADATA + 1)
+            if len(content) > MAX_METADATA:
+                raise ReferenceError('share_unresolved', 'La respuesta del enlace compartido supera el límite.')
+            page = content.decode('utf-8', errors='replace')
+            # Only publication URLs from canonical/og:url tags are considered. This
+            # resolves an address, never substitutes metadata for multimedia analysis.
+            for tag in re.findall(r'<(?:link|meta)\b[^>]*>', page, re.I):
+                attrs = dict((key.lower(), html.unescape(value)) for key, _, value in
+                             re.findall(r'([\w:-]+)\s*=\s*([\"\'])(.*?)\2', tag, re.S))
+                candidate = (attrs.get('href') if attrs.get('rel', '').lower() == 'canonical' else
+                             attrs.get('content') if attrs.get('property', '').lower() == 'og:url' else None)
+                if candidate:
+                    resolved = canonical_url(urllib.parse.urljoin(response.url, candidate))
+                    if '/share/' not in resolved:
+                        return resolved
+    except ReferenceError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ReferenceError('share_unavailable', f'No se resolvió el enlace compartido: {type(exc).__name__}.') from None
+    raise ReferenceError('share_unresolved', 'Instagram no devolvió la publicación del enlace compartido.')
 
 
 def media_url(value, *, resolve=True):
@@ -117,9 +175,18 @@ def gallery_media(document):
     if not isinstance(document, list):
         raise ReferenceError('extractor_invalid', 'gallery-dl no devolvió su lista de medios.')
     entries = [x for x in document if isinstance(x, list) and len(x) >= 3 and x[0] == 3]
-    if len(entries) != 1:
-        raise ReferenceError('unsupported_collection', 'Se requiere una imagen o un video; no se descarta parte de un carrusel.')
-    _, url, data = entries[0][:3]
+    if not entries:
+        raise ReferenceError('actual_media_missing', 'El extractor no devolvió medios completos.')
+    if len(entries) > MAX_ITEMS:
+        raise ReferenceError('unsupported_collection', 'La publicación no contiene entre uno y veinte medios completos.')
+    items = [_gallery_item(entry) for entry in entries]
+    if len(items) == 1:
+        return items[0]
+    return {'kind': 'carousel', 'items': items, 'caption': items[0]['caption']}
+
+
+def _gallery_item(entry):
+    _, url, data = entry[:3]
     if not isinstance(data, dict):
         raise ReferenceError('extractor_invalid', 'Falta metadata del medio.')
     extension = str(data.get('extension', '')).lower()
@@ -131,8 +198,16 @@ def gallery_media(document):
 
 
 def ytdlp_media(document):
-    if not isinstance(document, dict) or document.get('_type') in ('playlist', 'url', 'url_transparent') or document.get('entries'):
-        raise ReferenceError('unsupported_collection', 'yt-dlp no devolvió un video individual.')
+    if not isinstance(document, dict) or document.get('_type') in ('url', 'url_transparent'):
+        raise ReferenceError('unsupported_collection', 'yt-dlp no devolvió medios completos.')
+    if document.get('_type') == 'playlist' or document.get('entries'):
+        entries = document.get('entries')
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_ITEMS:
+            raise ReferenceError('unsupported_collection', 'La colección no contiene entre uno y veinte medios completos.')
+        items = [ytdlp_media(item) for item in entries]
+        if any(item['kind'] != 'reel' for item in items):
+            raise ReferenceError('unsupported_collection', 'El extractor devolvió una colección anidada.')
+        return items[0] if len(items) == 1 else {'kind': 'carousel', 'items': items, 'caption': str(document.get('description') or '')[:12000]}
     original_formats = document.get('formats') or [document]
     audio_expected = any(isinstance(x, dict) and (x.get('acodec') not in (None, 'none') or x.get('vcodec') == 'none') for x in original_formats)
     formats = [x for x in original_formats if isinstance(x, dict) and x.get('url') and x.get('ext') == 'mp4'
@@ -221,7 +296,7 @@ def prepare_inspection(path, directory, media, runner=subprocess.run):
     audio = None
     if media['hasAudio']:
         target = directory / 'reference-audio.wav'
-        result = runner(['ffmpeg', '-hide_banner', '-v', 'error', '-y', '-i', str(path), '-vn', '-ac', '1', '-ar', '16000', str(target)],
+        result = runner(['ffmpeg', '-hide_banner', '-v', 'error', '-y', '-i', str(path), '-vn', '-c:a', 'pcm_s16le', str(target)],
                         capture_output=True, text=True, timeout=120)
         if result.returncode or not target.is_file():
             raise ReferenceError('inspection_failed', 'No se pudo extraer el audio completo del reel.')
@@ -230,12 +305,18 @@ def prepare_inspection(path, directory, media, runner=subprocess.run):
 
 
 class InstagramResolver:
-    def __init__(self, options=None, *, runner=subprocess.run, downloader=download):
+    def __init__(self, options=None, *, runner=subprocess.run, downloader=download, share_resolver=resolve_share,
+                 authorized_resolver=None):
         self.options = options or {}
         self.runner, self.downloader = runner, downloader
+        self.share_resolver = share_resolver
+        self.authorized_resolver = authorized_resolver
 
     def resolve(self, url, directory):
         url = canonical_url(url)
+        original_url = url
+        if '/share/' in url:
+            url = self.share_resolver(url)
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         candidates = [(name, find_extractor(name, self.options.get(name))) for name in ('gallery-dl', 'yt-dlp')]
@@ -245,7 +326,7 @@ class InstagramResolver:
                 continue
             args = ([executable, '--config-ignore', '--no-input', '--no-colors', '--cache-file', ':memory:',
                      '--retries', '1', '--http-timeout', '20', '--dump-json', url] if name == 'gallery-dl' else
-                    [executable, '--ignore-config', '--no-cache-dir', '--no-playlist', '--skip-download',
+                    [executable, '--ignore-config', '--no-cache-dir', '--skip-download',
                      '--dump-single-json', '--no-warnings', '--socket-timeout', '20', '--retries', '1', url])
             try:
                 result = self.runner(args, capture_output=True, text=True, encoding='utf-8', errors='replace',
@@ -265,10 +346,41 @@ class InstagramResolver:
                     # A fallback must never silently select one item from a carousel.
                     raise
                 errors.append({'extractor': name, 'type': type(exc).__name__, 'detail': str(exc)[:1000]})
+        if selected is None and self.authorized_resolver is not None:
+            try:
+                selected = self.authorized_resolver(url, directory)
+                if ('/reel/' in url or '/tv/' in url) and selected['kind'] != 'reel':
+                    raise ReferenceError('actual_video_missing', 'El medio autorizado no coincide con el reel solicitado.')
+            except (AppError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                selected = None
+                errors.append({'extractor': 'composio_owned_media', 'type': type(exc).__name__, 'detail': str(exc)[:1000]})
         if selected is None:
             write_json(directory / 'failure.json', {'url': url, 'errors': errors})
             code = 'extractor_missing' if not any(executable for _, executable in candidates) else 'source_unavailable'
             raise ReferenceError(code, 'No hay un extractor disponible para esta referencia pública; revisar las herramientas del host.' if code == 'extractor_missing' else 'No se obtuvo el medio original; consultar failure.json privado.')
+        if selected['kind'] == 'carousel':
+            items = []
+            for index, item in enumerate(selected['items']):
+                folder = directory / f'item-{index:02d}'
+                folder.mkdir(exist_ok=True)
+                items.append(dict(self._download_item(item, original_url, folder), index=index))
+                if sum(Path(row['path']).stat().st_size for row in items) > MAX_BYTES:
+                    raise ReferenceError('source_too_large', 'El conjunto del carrusel supera 250 MiB.')
+            bundle = directory / 'reference-bundle.json'
+            write_json(bundle, {'url': original_url, 'items': [{key: item[key] for key in ('index', 'kind', 'sha256')} for item in items]})
+            manifest = {'kind': 'carousel', 'url': original_url, 'path': str(bundle), 'sha256': file_digest(bundle),
+                        'items': items, 'frames': [dict(frame, itemIndex=item['index']) for item in items for frame in item['frames']],
+                        'hasAudio': any(item['hasAudio'] for item in items), 'audio': None,
+                        'duration': sum(item['duration'] for item in items), 'caption': selected['caption'],
+                        'role': 'reference_only', 'visualReview': False, 'audioReview': False}
+        else:
+            manifest = self._download_item(selected, original_url, directory)
+        manifest['resolvedUrl'] = url
+        manifest['acquisition'] = selected.get('acquisition', 'public_extractor')
+        write_json(directory / 'source.json', manifest)
+        return manifest
+
+    def _download_item(self, selected, url, directory):
         path = directory / ('reference.' + selected['extension'])
         try:
             self.downloader(selected['url'], path)
@@ -284,5 +396,4 @@ class InstagramResolver:
             raise ReferenceError('source_unavailable', f'Error al recuperar o verificar referencia: {type(exc).__name__}') from None
         manifest = dict(media, url=url, path=str(path), sha256=file_digest(path), frames=frames, audio=audio,
                         caption=selected['caption'], role='reference_only', visualReview=False, audioReview=False)
-        write_json(directory / 'source.json', manifest)
         return manifest
