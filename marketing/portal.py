@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -192,6 +193,138 @@ class Portal:
         write_json(receipt_path, {'asset_id': asset_id, 'sha256': expected_sha, 'state': 'verified'})
         return asset_id
 
+    @staticmethod
+    def pending_preview_job(job, job_id, run_id, script_revision=None):
+        if (job.get('id') != job_id or job.get('run_id') != run_id
+                or job.get('state') != 'needs_attention' or job.get('review_pending') is not True
+                or (script_revision is not None and job.get('script_revision') != script_revision)):
+            raise AppError('El borrador requiere el mismo pedido y ejecución detenidos por revisión pendiente.')
+        return job
+
+    def preview(self, job_id, path, run_id):
+        """Attach private, technically readable bytes without changing the delivery gate."""
+        job_id, run_id = validate_id(job_id), validate_id(run_id)
+        with Store(self.config.runtime).lock(job_id):
+            return self._preview(job_id, Path(path).resolve(), run_id)
+
+    def _preview(self, job_id, path, run_id):
+        detail = self.get(job_id)
+        job = self.pending_preview_job(detail['job'], job_id, run_id)
+        script_revision = job['script_revision']
+        if path.suffix.lower() != '.mp4' or not path.is_file():
+            raise AppError('Se requiere un archivo MP4 existente para la vista previa.')
+        size = path.stat().st_size
+        if not 0 < size <= 750 * 1024 * 1024:
+            raise AppError('El borrador debe tener contenido y no superar 750 MB.')
+        sha = file_digest(path)
+        probe = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                               capture_output=True, text=True, timeout=60)
+        if probe.returncode:
+            raise AppError('FFprobe no pudo leer el borrador.')
+        metadata = json.loads(probe.stdout)
+        duration = float(metadata.get('format', {}).get('duration', 0))
+        if (not math.isfinite(duration) or duration <= 0
+                or not any(stream.get('codec_type') == 'video' for stream in metadata.get('streams', []))):
+            raise AppError('El borrador no contiene un video reproducible.')
+        decode = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
+                                 '-map', '0:v', '-map', '0:a?', '-f', 'null', '-'], capture_output=True, timeout=600)
+        if decode.returncode:
+            raise AppError('El borrador tiene errores de decodificación. No se cargó.')
+        if file_digest(path) != sha or path.stat().st_size != size:
+            raise AppError('El borrador cambió durante la comprobación técnica.')
+
+        # One receipt per run prevents a different hash from silently starting another upload.
+        receipt_path = self.root / job_id / f'preview-{run_id}.json'
+        identity = {'job_id': job_id, 'run_id': run_id, 'script_revision': script_revision,
+                    'name': f'borrador-{run_id}.mp4', 'size': size, 'sha256': sha}
+        existed = receipt_path.is_file()
+        if existed:
+            receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+            if any(receipt.get(key) != value for key, value in identity.items()):
+                raise AppError('El recibo de borrador corresponde a otro archivo o revisión. No se repitió la carga.')
+        else:
+            receipt = dict(identity, file=str(path), state='create_pending', technical_decode=True,
+                           perceptual_review='pending')
+            write_json(receipt_path, receipt)
+
+        # Refresh after the local decode. A lost create response is reconciled by the
+        # deterministic run-specific name, never by creating a second multipart upload.
+        detail = self.get(job_id)
+        self.pending_preview_job(detail['job'], job_id, run_id, script_revision)
+        matches = [asset for asset in detail.get('files', [])
+                   if asset.get('kind') == 'preview' and asset.get('name') == identity['name']
+                   and asset.get('state') != 'aborted']
+        if len(matches) > 1:
+            raise AppError('Hay más de una carga de borrador para esta ejecución. Se requiere reconciliación.')
+        asset = matches[0] if matches else None
+        if asset:
+            if (asset.get('script_revision') != script_revision or asset.get('size') != size
+                    or (receipt.get('asset_id') and receipt['asset_id'] != asset.get('id'))):
+                raise AppError('La carga remota del borrador no coincide con su recibo.')
+            receipt['asset_id'] = validate_id(asset['id'])
+            write_json(receipt_path, receipt)
+            if asset.get('state') != 'ready':
+                raise AppError('La carga del borrador quedó pendiente o incierta. No se repitió el multipart.')
+        elif existed:
+            raise AppError('La carga anterior del borrador no pudo reconciliarse. No se repitió.')
+        else:
+            target = self.call(f'/jobs/{job_id}/files', {'kind': 'preview', 'name': identity['name'],
+                               'size': size, 'scriptRevision': script_revision, 'runId': run_id})
+            receipt.update(asset_id=validate_id(target['id']), state='uploading')
+            write_json(receipt_path, receipt)
+            chunk_size = target.get('chunkSize')
+            if type(chunk_size) is not int or not 0 < chunk_size <= 16 * 1024 * 1024:
+                raise AppError('El portal devolvió un tamaño de parte inválido. La carga quedó pendiente.')
+            with path.open('rb') as stream:
+                part = 0
+                while block := stream.read(chunk_size):
+                    part += 1
+                    with self.request(f"/files/{receipt['asset_id']}/parts/{part}", method='PUT', raw=block) as response:
+                        json.load(response)
+            if file_digest(path) != sha:
+                raise AppError('El borrador cambió durante la carga. No se completó el multipart.')
+            completed = self.call(f"/files/{receipt['asset_id']}/complete", {})
+            if completed.get('sha256') != sha:
+                raise AppError('La huella informada al completar el borrador no coincide.')
+            receipt['state'] = 'uploaded'
+            write_json(receipt_path, receipt)
+
+        asset_id = receipt['asset_id']
+        remote_hash = hashlib.sha256()
+        total = 0
+        with self.request('/files/' + asset_id) as response:
+            while block := response.read(1024 * 1024):
+                total += len(block)
+                if total > size:
+                    raise AppError('La vista previa remota supera el tamaño del archivo comprobado.')
+                remote_hash.update(block)
+        if total != size or remote_hash.hexdigest() != sha or file_digest(path) != sha:
+            raise AppError('Los bytes del borrador remoto no coinciden con el archivo local.')
+        current = self.pending_preview_job(self.get(job_id)['job'], job_id, run_id, script_revision)
+
+        def confirm(value, reconciled=False):
+            self.pending_preview_job(value, job_id, run_id, script_revision)
+            if value.get('preview_id') != asset_id or value.get('preview_sha256') != sha:
+                raise AppError('El portal no confirmó esta vista previa. No se repitió la escritura.')
+            receipt.update(state='staged', sha256_verified=True)
+            write_json(receipt_path, receipt)
+            return {'id': job_id, 'state': 'needs_attention', 'asset_id': asset_id, 'sha256': sha,
+                    'review_pending': True, 'reconciled': reconciled}
+
+        if current.get('preview_id') == asset_id and current.get('preview_sha256') == sha:
+            return confirm(current, reconciled=True)
+        if receipt.get('state') in ('stage_pending', 'staged'):
+            raise AppError('La publicación privada del borrador quedó incierta. No se repitió.')
+        receipt['state'] = 'stage_pending'
+        write_json(receipt_path, receipt)
+        try:
+            result = self.call(f'/jobs/{job_id}/stage-preview', {'revision': current['revision'], 'runId': run_id,
+                                                               'assetId': asset_id, 'sha256': sha})
+            return confirm(result['job'])
+        except Exception:
+            # Read-only reconciliation also covers a lost successful response.
+            return confirm(self.get(job_id)['job'], reconciled=True)
+
     def reel(self, job_id, path, script_version, verification=None):
         path = Path(path).resolve()
         job = self.get(job_id)['job']
@@ -302,6 +435,10 @@ def main():
     reel.add_argument('job')
     reel.add_argument('path')
     reel.add_argument('--script-version', type=int, required=True)
+    preview = commands.add_parser('preview')
+    preview.add_argument('job')
+    preview.add_argument('path')
+    preview.add_argument('--run-id', required=True)
     args = parser.parse_args()
     try:
         portal = Portal()
@@ -315,6 +452,8 @@ def main():
             result = portal.get(args.job)
         elif args.command == 'script':
             result = portal.script(args.job, args.path)
+        elif args.command == 'preview':
+            result = portal.preview(args.job, args.path, args.run_id)
         else:
             result = portal.reel(args.job, args.path, args.script_version)
         print(json.dumps(result, ensure_ascii=False, indent=2))

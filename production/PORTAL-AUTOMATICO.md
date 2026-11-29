@@ -94,6 +94,19 @@ El worker inicia y detiene un hilo independiente que envía la proyección por `
 ## Verificación y límites
 
 Las pruebas del módulo usan archivos temporales y dobles de Codex/FFmpeg/portal; no llaman modelos ni producen cargos. Un test aprobado no acredita generación real con la sesión actual, acceso a Pinterest, escucha completa ni aceptación del resultado. La primera producción real debe conservar esos límites en su reporte y su evidencia.
+
+## Borrador privado mientras falta revisión completa
+
+Un pedido en `needs_attention` con `review_pending: true` puede ofrecer su MP4 existente como **borrador pendiente de revisión**. El asset tiene `kind: preview`, acceso privado y vínculo a la ejecución vigente. `stage-preview` conserva el estado, la causa del bloqueo y el historial; no convierte el borrador en una entrega final ni acredita reproducción visual o escucha. La entrega final sigue exigiendo su propio control completo de imagen, audio, portada y huellas.
+
+El conector ofrece `python -m marketing.portal preview ID RUTA_MP4 --run-id EJECUCION`. Comprueba pedido, ejecución y revisión de guion actuales; valida tamaño entre 1 byte y 750 MB, presencia de video, duración positiva y decodificación completa local de las pistas audiovisuales. Contrasta el hash antes y después de la comprobación y carga, y descarga los bytes privados para verificar su identidad. Estas comprobaciones son técnicas: no reemplazan la revisión perceptual. La API restringe crear y adjuntar estos borradores a la conexión de servicio.
+
+El recibo separado `runtime/portal/ID/preview-EJECUCION.json` se escribe en `create_pending` **antes** de iniciar la carga. Usa el nombre `borrador-EJECUCION.mp4` para reconciliar la creación con la lista de archivos del pedido. Una respuesta de creación incierta o una carga parcial no vuelven a crear assets ni a enviar partes. Si el servidor ya completó la carga, se verifican su ID, revisión, tamaño y hash antes de adjuntarla, sin repetir multipart. Antes de `stage-preview` se conserva `stage_pending`; una respuesta perdida solo se reconcilia por lectura del job y su `preview_id`/`preview_sha256`. Si el estado no puede confirmarse, queda pendiente de revisión del operador. No borrar recibos para forzar otra carga.
+
+El worker intenta esta vía solo después de confirmar remotamente el fallo `review_pending`. `attach_pending_preview` contrasta la identidad del workspace, pedido y ejecución; QA debe identificar el hash exacto del MP4 y el mismo `input_fingerprint` del brief, recalculado y contrastado con el recibo y la copia original del pedido. Los nuevos recibos fijan también la huella del snapshot al preparar el trabajo; los recibos anteriores se contrastan con la identidad y las indicaciones de su snapshot. No se modifica `QA.json`, `result.json` ni el export. Si falla el borrador, se registra `preview_status: unavailable` sin sustituir el diagnóstico original, relanzar generación o habilitar la entrega.
+
+La función requiere desplegar ambos lados, Site y conector. Agregar el código no carga automáticamente borradores de intentos anteriores: se adjuntan expresamente con la CLI o el helper después de verificar su procedencia. La revisión completa sigue pendiente hasta que exista evidencia real del archivo exacto.
+
 ## Corrección de música desde un pedido detenido
 
 El aviso de fuente musical faltante ofrece un formulario junto al estado: permite seleccionar un audio existente, adjuntar otro o indicar una publicación pública concreta de YouTube/Instagram. Si las instrucciones nombran inequívocamente un audio adjunto, el formulario lo preselecciona y espera «Guardar música y continuar». El servidor valida pertenencia, formato, cargas completas y revisión vigente. Conserva el resto del encargo y el cupo del envío original.

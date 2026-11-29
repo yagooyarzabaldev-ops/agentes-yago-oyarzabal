@@ -593,6 +593,50 @@ class PortalWorkerTests(unittest.TestCase):
                 self.assertEqual(receipt['error_code'], 'request_changed')
         self.root = original_root
 
+    def test_narrator_pending_preview_uses_post_narration_fingerprint(self):
+        worker, state, events = self.narrator_worker_fixture()
+        original_call, original_pull = worker.portal.call, worker.portal.pull
+
+        def call(route, body):
+            result = original_call(route, body)
+            if route.endswith('/production-error'):
+                state['review_pending'] = True
+                return {'job': dict(state)}
+            return result
+
+        def pull(job_id):
+            original = original_pull(job_id)
+            snapshot = worker.runtime / job_id / 'pedido.json'
+            write_json(snapshot, json.loads(Path(original['snapshot']).read_text(encoding='utf-8')))
+            return {'snapshot': str(snapshot)}
+
+        def validate(workspace):
+            events.append('validate')
+            brief = json.loads((workspace / 'brief.json').read_text(encoding='utf-8'))
+            write_json(workspace / 'output/QA.json', {'status': 'pending',
+                'input_fingerprint': brief['input_fingerprint'],
+                'video_sha256': file_digest(workspace / 'output/reel.mp4')})
+            raise ProductionIssue('review_pending', 'Revisión completa pendiente')
+
+        def preview(job_id, path, run_id):
+            events.append('preview')
+            receipt = json.loads(worker.receipt_path(job_id).read_text(encoding='utf-8'))
+            brief = json.loads((path.parent.parent / 'brief.json').read_text(encoding='utf-8'))
+            self.assertNotEqual(receipt['planning_fingerprint'], receipt['input_fingerprint'])
+            self.assertEqual(receipt['input_fingerprint'], brief_fingerprint(brief))
+            self.assertEqual(brief['narration_stage'], 'render')
+            self.assertEqual(run_id, state['run_id'])
+            return {'state': 'needs_attention', 'review_pending': True}
+
+        worker.portal.call, worker.portal.pull, worker.portal.preview = call, pull, preview
+        worker.validator = validate
+        self.assertEqual(self.run_narrator_fixture(worker, state)['state'], 'needs_attention')
+        self.assertEqual(events, ['planning', 'narrate', 'render', 'validate', 'error', 'preview'])
+        receipt = json.loads(worker.receipt_path('job123').read_text(encoding='utf-8'))
+        self.assertEqual(receipt['preview_status'], 'attached')
+        self.assertEqual(receipt['error_code'], 'review_pending')
+        self.assertNotIn('delivery', receipt)
+
     def test_narrator_render_cannot_change_script_or_forge_brief_fingerprint(self):
         original_root = self.root
         for change in ('script', 'fingerprint'):
@@ -909,7 +953,7 @@ class PortalWorkerTests(unittest.TestCase):
             raise AppError('No se pudo generar el archivo.')
         worker = Worker(portal=portal,executor=blocked_executor,validator=lambda ws:self.fail('No validation after execution failure'))
         with patch('marketing.portal_worker.find_codex',return_value='codex.exe'), \
-             patch('marketing.portal_worker.prepare_workspace'), \
+             patch('marketing.portal_worker.prepare_workspace', return_value={'input_fingerprint': brief_fingerprint({'id': 'job123'})}), \
              patch('marketing.portal_worker.activity',return_value=__import__('contextlib').nullcontext()):
             result = worker.process_one(dict(state))
             blocked = worker.process_one({'id':'newjob','state':'received','revision':0})

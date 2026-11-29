@@ -962,6 +962,47 @@ class Worker:
             raise ProductionIssue('request_changed', 'Los insumos del montaje cambiaron después de fijar la voz de locutor.')
         validate_narration_bundle(workspace, receipt['narration'])
 
+    def attach_pending_preview(self, job_id, receipt):
+        """Reuse the existing export; never repair QA, render, or release delivery."""
+        job_id = validate_id(job_id)
+        run_id = validate_id(str(receipt.get('run_id') or ''))
+        if (receipt.get('job_id') != job_id or receipt.get('state') != 'needs_attention'
+                or receipt.get('error_code') != 'review_pending' or receipt.get('remote_state_unknown')):
+            raise AppError('La vista previa requiere un fallo de revisión confirmado de este pedido.')
+        workspace = safe_target(self.runtime, f'workspaces/{job_id}')
+        if Path(receipt.get('workspace') or '').resolve() != workspace.resolve():
+            raise AppError('El recibo no identifica el espacio de producción de este pedido.')
+        snapshot_path = safe_target(self.runtime, f'{job_id}/pedido.json')
+        if receipt.get('snapshot_sha256') and file_digest(snapshot_path) != receipt['snapshot_sha256']:
+            raise AppError('La copia del pedido cambió después de preparar producción.')
+        snapshot = load_json(snapshot_path, max_bytes=2_000_000)
+        original = snapshot.get('job', {})
+        brief = load_json(safe_target(workspace, 'brief.json'))
+        qa = load_json(safe_target(workspace, 'output/QA.json'))
+        video = safe_target(workspace, 'output/reel.mp4')
+        fingerprint = brief.get('input_fingerprint')
+        if (original.get('id') != job_id or original.get('run_id') != run_id
+                or brief.get('id') != job_id or brief.get('run_id') != run_id
+                or not fingerprint or brief_fingerprint(brief) != fingerprint
+                or qa.get('input_fingerprint') != fingerprint
+                or (receipt.get('input_fingerprint') and receipt['input_fingerprint'] != fingerprint)
+                or not video.is_file() or qa.get('video_sha256') != file_digest(video)):
+            raise AppError('El borrador, QA y los insumos no corresponden a la misma ejecución.')
+        current = Portal.pending_preview_job(self.portal.get(job_id)['job'], job_id, run_id)
+        for key in ('title', 'brief', 'references', 'voice_mode', 'production_requirements'):
+            if current.get(key) != original.get(key):
+                raise AppError('El pedido cambió desde el montaje; no se adjuntó un borrador desactualizado.')
+        # Older receipts lack input_fingerprint. Their snapshot still pins the run
+        # and original request; the QA hash and recomputed brief bind the export.
+        for key in ('title', 'brief', 'references'):
+            if brief.get(key) != original.get(key):
+                raise AppError('El brief no coincide con la copia original del pedido.')
+        if (brief.get('voice_mode') != (original.get('voice_mode') or 'auto')
+                or brief.get('production_requirements') != requirements(original)
+                or brief.get('requestedScript') != str(original.get('script') or '')):
+            raise AppError('Las indicaciones de producción no coinciden con la copia del pedido.')
+        return self.portal.preview(job_id, video, run_id)
+
     def process_one(self, candidate):
         if self.environment_blocked():
             self.show_blocked()
@@ -1010,7 +1051,8 @@ class Worker:
             narrator_mode = snapshot['job'].get('voice_mode') == 'narrator_lito'
             if narrator_mode:
                 receipt['planning_fingerprint'] = brief['input_fingerprint']
-            receipt.update(state='running', workspace=str(workspace), started_at=now())
+            receipt.update(state='running', workspace=str(workspace), started_at=now(),
+                           input_fingerprint=initial_fingerprint, snapshot_sha256=file_digest(pulled['snapshot']))
             write_json(receipt_path, receipt)
             self.transition('busy', 'generating')
             log_path = self.runtime / 'receipts' / (job_id + '.codex.log')
@@ -1064,6 +1106,7 @@ class Worker:
             if isinstance(error, ProductionIssue) and error.environment_blocked:
                 self.block_environment(error)
             # Reconcile a lost delivery response before marking an error, never repeat the upload.
+            error_confirmed = False
             try:
                 current = self.portal.get(job_id)['job']
                 if current.get('state') == 'delivered':
@@ -1071,9 +1114,21 @@ class Worker:
                     write_json(receipt_path, receipt)
                     return {'id': job_id, 'state': 'delivered', 'reconciled': True}
                 if current.get('run_id') == production_run and current.get('state') in ('producing', 'script_approved'):
-                    self.portal.call(f'/jobs/{job_id}/production-error', {'revision': current['revision'], 'runId': production_run, 'feedback': feedback[:1500]})
+                    current = self.portal.call(f'/jobs/{job_id}/production-error', {'revision': current['revision'], 'runId': production_run,
+                                               'feedback': feedback[:1500], 'errorCode': code})['job']
+                error_confirmed = (current.get('run_id') == production_run and current.get('state') == 'needs_attention'
+                                   and current.get('review_pending') is True)
             except Exception:
                 receipt['remote_state_unknown'] = True
+                write_json(receipt_path, receipt)
+            if code == 'review_pending' and error_confirmed:
+                try:
+                    preview = self.attach_pending_preview(job_id, receipt)
+                    receipt.update(preview=preview, preview_status='attached')
+                except Exception as preview_error:
+                    # Keep the original diagnostic and artifacts. Preview failure
+                    # neither retries production nor weakens the final review gate.
+                    receipt.update(preview_status='unavailable', preview_error_type=type(preview_error).__name__)
                 write_json(receipt_path, receipt)
             return {'id': job_id, 'state': receipt['state']}
         finally:
